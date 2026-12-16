@@ -42,6 +42,7 @@
 // Сигналинг — наш server.js (/ws), медиа идёт напрямую WebRTC.
 // STUN публичный Google; для надёжности через мобильную сеть может понадобиться TURN (см. README).
 //
+// v3 (2026-12-16: TURN Open Relay, явная сериализация SDP/кандидатов, защита от дублей offer)
 // v2 (2026-12-16, после живого теста): автопереподключение сигналинга с backoff,
 // свежий RTCPeerConnection при повторном входе партнёра, keepalive ping,
 // честный статус ICE, ICE restart при обрыве медиа.
@@ -58,6 +59,7 @@ let reconnectTimer = null;
 let pingTimer = null, lastPongAt = 0;
 let makingOffer = false;
 let iceRestartTried = false;
+let localCand = {}, remoteCand = {}, outIce = [];
 
 function status(t) { $("status").textContent = t; }
 function iceStatus() {
@@ -67,21 +69,64 @@ function iceStatus() {
 
 function resetPeer() {
   if (pc) { try { pc.close(); } catch (e) {} pc = null; }
-  pendingIce = [];
+  pendingIce = []; localCand = {}; remoteCand = {}; outIce = [];
   makingOffer = false;
   iceRestartTried = false;
   $("remote").srcObject = null;
   $("placeholder").style.display = "flex";
 }
 
-function newPeer() {
-  pc = new RTCPeerConnection({
-    iceServers: [
+
+// --- ICE servers: Google STUN + бесплатный TURN Open Relay Project (metered.ca) ---
+// Публичный static-auth секрет опубликован на официальной странице проекта
+// (https://www.metered.ca/tools/openrelay/): staticauth.openrelay.metered.ca,
+// secret "openrelayprojectsecret". Креды временные: username = "<expiry>:minka",
+// credential = base64(HMAC-SHA1(secret, username)) — считается прямо в браузере.
+// Плюс legacy публичные креды openrelayproject/openrelayproject как запасной вариант.
+// Если оба перестанут работать: бесплатный аккаунт metered.ca (20 ГБ/мес) или свой coturn.
+let iceServersCache = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+];
+async function buildIceServers() {
+  try {
+    const expiry = Math.floor(Date.now() / 1000) + 6 * 3600;
+    const username = expiry + ":minka";
+    const key = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode("openrelayprojectsecret"),
+      { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+    const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(username));
+    const credential = btoa(String.fromCharCode(...new Uint8Array(sig)));
+    iceServersCache = [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
-      // TURN сюда одной строкой, если медиа не пойдёт через мобильную сеть:
-      // { urls: "turn:...", username: "...", credential: "..." },
-    ],
+      { urls: "turn:staticauth.openrelay.metered.ca:80", username, credential },
+      { urls: "turn:staticauth.openrelay.metered.ca:443", username, credential },
+      { urls: "turn:staticauth.openrelay.metered.ca:443?transport=tcp", username, credential },
+      { urls: "turns:staticauth.openrelay.metered.ca:443?transport=tcp", username, credential },
+      { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
+      { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
+    ];
+  } catch (e) { /* остаёмся на STUN */ }
+  return iceServersCache;
+}
+// Явная сериализация SDP/кандидатов: не полагаемся на toJSON (Safari исторически
+// сериализовал RTCSessionDescription/RTCIceCandidate в пустой объект -> ICE вечно "new").
+function sdpJSON(desc) { return { type: desc.type, sdp: desc.sdp }; }
+function candJSON(c) {
+  return { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment };
+}
+function candType(c) {
+  const m = / typ (\w+)/.exec((c && c.candidate) || "");
+  return m ? m[1] : "?";
+}
+
+function newPeer() {
+  pc = new RTCPeerConnection({
+    iceServers: iceServersCache,
+    iceCandidatePoolSize: 2,
+    bundlePolicy: "max-bundle",
+    rtcpMuxPolicy: "require",
   });
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
   pc.ontrack = (e) => {
@@ -96,8 +141,13 @@ function newPeer() {
     }
   };
   pc.onicecandidate = (e) => {
-    if (e.candidate && ws && ws.readyState === 1)
-      ws.send(JSON.stringify({ type: "ice", candidate: e.candidate }));
+    if (!e.candidate) { status("Кандидаты собраны: " + JSON.stringify(localCand) + iceStatus()); return; }
+    const t = candType(e.candidate); localCand[t] = (localCand[t] || 0) + 1;
+    const msg = JSON.stringify({ type: "ice", candidate: candJSON(e.candidate) });
+    if (ws && ws.readyState === 1) ws.send(msg); else outIce.push(msg);
+  };
+  pc.onicecandidateerror = (e) => {
+    status("Ошибка ICE-кандидата: " + (e.url || "") + " код " + e.errorCode + " " + (e.errorText || "") + iceStatus());
   };
   pc.oniceconnectionstatechange = () => {
     status("Соединение с Минкой…" + iceStatus());
@@ -116,14 +166,26 @@ function newPeer() {
   return pc;
 }
 
+async function addRemoteCand(c) {
+  if (!c || !c.candidate) return;
+  const t = candType(c); remoteCand[t] = (remoteCand[t] || 0) + 1;
+  try { await pc.addIceCandidate(c); }
+  catch (e) { status("Кандидат отклонён (" + t + "): " + e.message + iceStatus()); }
+}
+
 async function makeOffer(iceRestart) {
   if (!ws || ws.readyState !== 1 || makingOffer) return;
+  // Дубли ready (сервер шлёт ready обоим при каждом входе) не должны
+  // пересоздавать offer и сбрасывать уже идущий ICE обратно в "new".
+  if (!iceRestart && pc && pc.signalingState === "have-local-offer") return;
+  if (!iceRestart && pc && pc.remoteDescription && pc.signalingState === "stable" &&
+      ["checking", "connected", "completed"].includes(pc.iceConnectionState)) return;
   if (!pc || pc.connectionState === "closed" || pc.connectionState === "failed") { resetPeer(); newPeer(); }
   makingOffer = true;
   try {
     const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
     await pc.setLocalDescription(offer);
-    ws.send(JSON.stringify({ type: "offer", sdp: pc.localDescription }));
+    ws.send(JSON.stringify({ type: "offer", sdp: sdpJSON(pc.localDescription) }));
     status("Звоню Минке…" + iceStatus());
   } finally { makingOffer = false; }
 }
@@ -147,6 +209,7 @@ function connectSignaling() {
   ws.onopen = () => {
     reconnectDelay = 1000;
     status("В комнате. Жду Минку…");
+    for (const m of outIce) ws.send(m); outIce = [];
     startPing();
   };
   ws.onclose = (ev) => {
@@ -184,11 +247,14 @@ function connectSignaling() {
     else if (msg.type === "ready") { await makeOffer(false); }
     else if (msg.type === "answer") {
       if (!pc) return;
-      await pc.setRemoteDescription(msg.sdp).catch(() => {});
-      for (const c of pendingIce) await pc.addIceCandidate(c).catch(() => {});
-      pendingIce = [];
+      try {
+        await pc.setRemoteDescription(msg.sdp);
+        for (const c of pendingIce) await addRemoteCand(c);
+        pendingIce = [];
+        status("Ответ Минки получен, кандидаты: " + JSON.stringify(remoteCand) + iceStatus());
+      } catch (e) { status("Ошибка answer: " + e.message + iceStatus()); }
     } else if (msg.type === "ice") {
-      if (pc && pc.remoteDescription) await pc.addIceCandidate(msg.candidate).catch(() => {});
+      if (pc && pc.remoteDescription) await addRemoteCand(msg.candidate);
       else pendingIce.push(msg.candidate);
     } else if (msg.type === "state") {
       $("badge").textContent = "Минка · i₀ · " + msg.state;
@@ -220,6 +286,7 @@ $("connect").addEventListener("click", async () => {
       return;
     }
   }
+  await buildIceServers();
   connectSignaling();
 });
 </script>
