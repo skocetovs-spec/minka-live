@@ -60,6 +60,15 @@
 </main>
 <script>
 "use strict";
+// =====================================================================
+// v5 TURN (2026-12-16): публичные креды Open Relay мертвы (staticauth не
+// отвечает, openrelayproject/openrelayproject отклоняются, ICE error 701).
+// Рабочий путь — бесплатный аккаунт metered.ca (20 ГБ/мес, без карты):
+// вставить сюда ОДНУ строку — app name и credential apiKey из дашборда
+// (НЕ secret key!). Либо передать в ссылке: ?turnApp=ИМЯ&turnKey=КЛЮЧ
+// (apiKey credential-scoped, Metered разрешает его во фронтенде).
+const TURN_CONFIG = { meteredApp: "", meteredApiKey: "" }; // <-- СЮДА
+// =====================================================================
 const canvas = document.getElementById('minka');
 const ctx = canvas.getContext('2d');
 const W = canvas.width, H = canvas.height;
@@ -215,6 +224,7 @@ document.getElementById('speakPhrase').addEventListener('click', () => {
 
 // --- WebRTC + сигналинг (роль minka, отвечает на offer Сергея) ---
 // STUN публичный Google; для надёжности через мобильную сеть может понадобиться TURN (см. README).
+// v5 (2026-12-16: TURN только по metered apiKey, мёртвые публичные креды убраны)
 // v4 (2026-12-16: гонка offer/answer — очередь операций, дубль offer = повторный
 // answer без пересоздания PC, renegotiation на том же PC, запрос ICE restart)
 // v3 (2026-12-16: TURN Open Relay, явная сериализация SDP/кандидатов, защита от дублей offer)
@@ -241,7 +251,7 @@ if (params.get('room')) document.getElementById('room').value = params.get('room
 
 function iceStatus(){
   if (!pc) return '';
-  return ' · ICE: ' + pc.iceConnectionState + ' · связь: ' + pc.connectionState + ' · сигн.: ' + pc.signalingState;
+  return ' · ICE: ' + pc.iceConnectionState + ' · связь: ' + pc.connectionState + ' · сигн.: ' + pc.signalingState + ' · TURN: ' + turnStatus;
 }
 
 function resetPeer(){
@@ -252,37 +262,39 @@ function resetPeer(){
   document.getElementById('remote').srcObject = null;
 }
 
-// --- ICE servers: Google STUN + бесплатный TURN Open Relay Project (metered.ca) ---
-// Публичный static-auth секрет опубликован на официальной странице проекта
-// (https://www.metered.ca/tools/openrelay/): staticauth.openrelay.metered.ca,
-// secret "openrelayprojectsecret". Креды временные: username = "<expiry>:minka",
-// credential = base64(HMAC-SHA1(secret, username)) — считается прямо в браузере.
-// Плюс legacy публичные креды openrelayproject/openrelayproject как запасной вариант.
-// Если оба перестанут работать: бесплатный аккаунт metered.ca (20 ГБ/мес) или свой coturn.
+// --- ICE servers: STUN + TURN metered.ca по apiKey из TURN_CONFIG выше ---
+// Публичные Open Relay креды удалены в v5: они мертвы и только тормозили
+// сбор кандидатов ошибками 701. Без apiKey остаёмся на STUN (relay не будет).
+let turnStatus = "не настроен";
 let iceServersCache = [
   { urls: "stun:stun.l.google.com:19302" },
-  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
 ];
 async function buildIceServers() {
+  const q = new URLSearchParams(location.search);
+  const app = (q.get("turnApp") || TURN_CONFIG.meteredApp || "").trim();
+  const key = (q.get("turnKey") || TURN_CONFIG.meteredApiKey || "").trim();
+  if (!app || !key) { turnStatus = "не настроен (нет metered apiKey)"; return iceServersCache; }
   try {
-    const expiry = Math.floor(Date.now() / 1000) + 6 * 3600;
-    const username = expiry + ":minka";
-    const key = await crypto.subtle.importKey(
-      "raw", new TextEncoder().encode("openrelayprojectsecret"),
-      { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
-    const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(username));
-    const credential = btoa(String.fromCharCode(...new Uint8Array(sig)));
-    iceServersCache = [
-      { urls: "stun:stun.l.google.com:19302" },
-      { urls: "stun:stun1.l.google.com:19302" },
-      { urls: "turn:staticauth.openrelay.metered.ca:80", username, credential },
-      { urls: "turn:staticauth.openrelay.metered.ca:443", username, credential },
-      { urls: "turn:staticauth.openrelay.metered.ca:443?transport=tcp", username, credential },
-      { urls: "turns:staticauth.openrelay.metered.ca:443?transport=tcp", username, credential },
-      { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
-      { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
-    ];
-  } catch (e) { /* остаёмся на STUN */ }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    const resp = await fetch(
+      "https://" + encodeURIComponent(app) + ".metered.live/api/v1/turn/credentials?apiKey=" + encodeURIComponent(key),
+      { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const fetched = await resp.json();
+    if (!Array.isArray(fetched) || !fetched.length) throw new Error("пустой ответ");
+    const seen = new Set();
+    iceServersCache = [...iceServersCache, ...fetched].filter((s) => {
+      const u = JSON.stringify(s && s.urls);
+      if (!s || !s.urls || seen.has(u)) return false;
+      seen.add(u); return true;
+    });
+    turnStatus = "metered (" + fetched.length + " записей)";
+  } catch (e) {
+    turnStatus = "metered ОШИБКА: " + e.message;
+  }
   return iceServersCache;
 }
 // Явная сериализация SDP/кандидатов: не полагаемся на toJSON (Safari исторически
