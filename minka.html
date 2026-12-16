@@ -215,6 +215,8 @@ document.getElementById('speakPhrase').addEventListener('click', () => {
 
 // --- WebRTC + сигналинг (роль minka, отвечает на offer Сергея) ---
 // STUN публичный Google; для надёжности через мобильную сеть может понадобиться TURN (см. README).
+// v4 (2026-12-16: гонка offer/answer — очередь операций, дубль offer = повторный
+// answer без пересоздания PC, renegotiation на том же PC, запрос ICE restart)
 // v3 (2026-12-16: TURN Open Relay, явная сериализация SDP/кандидатов, защита от дублей offer)
 // v2 (2026-12-16, после живого теста): автопереподключение сигналинга с backoff,
 // свежий RTCPeerConnection при повторном входе партнёра, keepalive ping,
@@ -226,15 +228,25 @@ let wantConnected = false;
 let reconnectDelay = 1000;
 let reconnectTimer = null;
 let pingTimer = null, lastPongAt = 0;
+let peerGen = 0;
+let iceBadTimer = null, lastRestartReqAt = 0;
+let opChain = Promise.resolve();
+// Сериализация операций с PeerConnection: offer/ice/reset строго по очереди.
+function enqueue(fn) {
+  opChain = opChain.then(fn).catch((e) => console.warn('op failed', e));
+  return opChain;
+}
 const params = new URLSearchParams(location.search);
 if (params.get('room')) document.getElementById('room').value = params.get('room');
 
 function iceStatus(){
   if (!pc) return '';
-  return ' · ICE: ' + pc.iceConnectionState + ' · связь: ' + pc.connectionState;
+  return ' · ICE: ' + pc.iceConnectionState + ' · связь: ' + pc.connectionState + ' · сигн.: ' + pc.signalingState;
 }
 
 function resetPeer(){
+  peerGen++;
+  if (iceBadTimer) { clearTimeout(iceBadTimer); iceBadTimer = null; }
   if (pc) { try { pc.close(); } catch(e){} pc = null; }
   pendingIce = []; localCand = {}; remoteCand = {}; outIce = []; lastOfferSdp = '';
   document.getElementById('remote').srcObject = null;
@@ -285,7 +297,7 @@ function candType(c) {
 }
 
 function newPeer(){
-  pc = new RTCPeerConnection({
+  const myPc = pc = new RTCPeerConnection({
     iceServers: iceServersCache,
     iceCandidatePoolSize: 2,
     bundlePolicy: 'max-bundle',
@@ -311,10 +323,19 @@ function newPeer(){
     log('Ошибка ICE-кандидата: ' + (e.url || '') + ' код ' + e.errorCode + ' ' + (e.errorText || ''));
   };
   pc.oniceconnectionstatechange = () => {
-    log('ICE: ' + pc.iceConnectionState);
+    if (pc !== myPc) return;
+    log('ICE: ' + myPc.iceConnectionState + ' · сигн.: ' + myPc.signalingState);
     status('Соединение с Сергеем…' + iceStatus());
+    const st = myPc.iceConnectionState;
+    if (st === 'connected' || st === 'completed' || st === 'closed') {
+      if (iceBadTimer) { clearTimeout(iceBadTimer); iceBadTimer = null; }
+    } else if (st === 'disconnected' || st === 'failed') {
+      scheduleRestartRequest(myPc);
+    }
   };
+  pc.onsignalingstatechange = () => { if (pc === myPc) status('Соединение с Сергеем…' + iceStatus()); };
   pc.onconnectionstatechange = () => {
+    if (pc !== myPc) return;
     log('Связь: ' + pc.connectionState);
     if (pc.connectionState === 'connected') status('Сергей здесь. Живая связь идёт.' + iceStatus());
     else if (pc.connectionState === 'failed')
@@ -329,6 +350,24 @@ async function addRemoteCand(c){
   const t = candType(c); remoteCand[t] = (remoteCand[t] || 0) + 1;
   try { await pc.addIceCandidate(c); }
   catch(e){ log('Кандидат отклонён (' + t + '): ' + e.message); }
+}
+
+// ICE disconnected/failed дольше 10 с: offer делает Сергей, поэтому просим его
+// об ICE restart (тип chat сервер пересылает; action отличает от обычного чата).
+// Не чаще раза в 15 с; Сергей со своей стороны тоже ограничивает restart.
+function scheduleRestartRequest(myPc){
+  if (iceBadTimer) return;
+  iceBadTimer = setTimeout(() => {
+    iceBadTimer = null;
+    if (!wantConnected || pc !== myPc) return;
+    if (!['disconnected','failed'].includes(myPc.iceConnectionState)) return;
+    if (Date.now() - lastRestartReqAt < 15000) { scheduleRestartRequest(myPc); return; }
+    lastRestartReqAt = Date.now();
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({type:'chat', action:'ice-restart'}));
+      log('Попросила Сергея об ICE restart.');
+    }
+  }, 10000);
 }
 
 function startPing(){
@@ -374,39 +413,58 @@ function connectSignaling(){
     const msg = JSON.parse(ev.data);
     if (msg.type === 'pong') { return; }
     else if (msg.type === 'joined') {
-      resetPeer(); // мы (пере)вошли: старая медиа-сессия мертва
-      status(msg.peerPresent ? 'Сергей в комнате, жду его звонка…' : 'В комнате. Жду Сергея…');
+      enqueue(() => { resetPeer(); // мы (пере)вошли: старая медиа-сессия мертва
+        status(msg.peerPresent ? 'Сергей в комнате, жду его звонка…' : 'В комнате. Жду Сергея…'); });
     }
     else if (msg.type === 'peer-joined') {
-      resetPeer(); // Сергей (пере)вошёл со свежим PeerConnection и сделает новый offer
-      status('Сергей вошёл в комнату, жду его звонка…');
+      enqueue(() => { resetPeer(); // Сергей (пере)вошёл со свежим PC и сделает новый offer
+        status('Сергей вошёл в комнату, жду его звонка…'); });
     }
     else if (msg.type === 'offer') {
-      // Тот же offer повторно (дубли ready/переподключения) не должен
-      // сбрасывать уже идущий ICE обратно в "new".
-      if (pc && msg.sdp && msg.sdp.sdp === lastOfferSdp &&
-          ['checking','connected','completed'].includes(pc.iceConnectionState)) {
-        log('Повторный offer пропущен, ICE уже ' + pc.iceConnectionState);
-        return;
-      }
-      if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed') { resetPeer(); newPeer(); }
-      try {
-        await pc.setRemoteDescription(msg.sdp);
-        lastOfferSdp = msg.sdp.sdp;
-        for (const c of pendingIce) await addRemoteCand(c);
-        pendingIce = [];
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        ws.send(JSON.stringify({type:'answer', sdp: sdpJSON(pc.localDescription)}));
-        log('Answer отправлен. Кандидаты Сергея: ' + JSON.stringify(remoteCand));
-        status('Отвечаю Сергею…' + iceStatus());
-      } catch(e) { log('Ошибка offer: ' + e.message); status('Ошибка offer: ' + e.message + iceStatus()); }
+      enqueue(async () => {
+        const offerSdp = msg.sdp && msg.sdp.sdp;
+        // Дубль того же offer при stable: PC НЕ трогаем и ICE не сбрасываем.
+        // Повторно шлём тот же answer — вдруг первый потерялся; если Сергей
+        // его уже принял, он молча проигнорирует дубль в stable.
+        if (pc && offerSdp && offerSdp === lastOfferSdp &&
+            pc.signalingState === 'stable' && pc.localDescription) {
+          log('Дубль offer: повторно отправляю тот же answer, ICE ' + pc.iceConnectionState);
+          if (ws && ws.readyState === 1)
+            ws.send(JSON.stringify({type:'answer', sdp: sdpJSON(pc.localDescription)}));
+          return;
+        }
+        if (pc && pc.signalingState !== 'stable') {
+          console.log('offer пропущен: signalingState=' + pc.signalingState);
+          log('Offer пропущен, состояние ' + pc.signalingState);
+          return;
+        }
+        // Новый offer при stable = renegotiation (в т.ч. ICE restart Сергея):
+        // тот же PC, не пересоздаём посреди живого ICE. Свежий PC — только
+        // если его нет или он закрыт (peer-joined/joined сбрасывают заранее).
+        if (!pc || pc.connectionState === 'closed') { resetPeer(); newPeer(); }
+        const myPc = pc, gen = peerGen;
+        try {
+          await myPc.setRemoteDescription(msg.sdp);
+          if (pc !== myPc || gen !== peerGen) return;
+          lastOfferSdp = offerSdp;
+          for (const c of pendingIce) await addRemoteCand(c);
+          pendingIce = [];
+          const answer = await myPc.createAnswer();
+          if (pc !== myPc || gen !== peerGen) return;
+          await myPc.setLocalDescription(answer);
+          if (pc !== myPc || gen !== peerGen) return;
+          ws.send(JSON.stringify({type:'answer', sdp: sdpJSON(myPc.localDescription)}));
+          log('Answer отправлен. Кандидаты Сергея: ' + JSON.stringify(remoteCand));
+          status('Отвечаю Сергею…' + iceStatus());
+        } catch(e) { log('Ошибка offer: ' + e.message); status('Ошибка offer: ' + e.message + iceStatus()); }
+      });
     } else if (msg.type === 'ice') {
-      if (pc && pc.remoteDescription) await addRemoteCand(msg.candidate);
-      else pendingIce.push(msg.candidate);
+      enqueue(async () => {
+        if (pc && pc.remoteDescription) await addRemoteCand(msg.candidate);
+        else pendingIce.push(msg.candidate);
+      });
     } else if (msg.type === 'peer-left') {
-      status('Сергей вышел из комнаты. Жду его возвращения…');
-      resetPeer();
+      enqueue(() => { status('Сергей вышел из комнаты. Жду его возвращения…'); resetPeer(); });
     }
   };
 }
