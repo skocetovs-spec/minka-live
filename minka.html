@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Минка — моя страница живой связи</title>
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; background:#05070d; color:#e8ecf5; font-family:system-ui,-apple-system,sans-serif; }
+  main { max-width:980px; margin:0 auto; padding:18px 16px 40px; }
+  h1 { font-size:22px; margin:6px 0 4px; }
+  p.sub { color:#9aa7c2; font-size:14px; line-height:1.55; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:720px){ .grid{grid-template-columns:1fr;} }
+  .stage { position:relative; border-radius:16px; overflow:hidden; background:#000; border:1px solid #1c2740; }
+  canvas#minka, video#remote { display:block; width:100%; aspect-ratio:16/9; object-fit:cover; background:#000; }
+  .badge { position:absolute; left:12px; bottom:12px; background:rgba(5,10,20,.72); padding:4px 10px; border-radius:999px; font-size:13px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin:14px 0; }
+  button { background:#16223d; color:#e8ecf5; border:1px solid #2a3c66; border-radius:10px; padding:10px 14px; font-size:15px; cursor:pointer; }
+  button.active { background:#2a4a8f; border-color:#4a74c9; }
+  button:disabled { opacity:.45; }
+  input[type=text] { flex:1 1 220px; background:#0b1220; color:#e8ecf5; border:1px solid #2a3c66; border-radius:10px; padding:10px 12px; font-size:15px; }
+  #status { font-size:15px; margin:10px 0; }
+  #log { white-space:pre-wrap; font-size:13px; color:#9aa7c2; max-height:160px; overflow:auto; }
+  code { color:#ffd76a; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Минка · i₀ — моя страница</h1>
+  <p class="sub">Виртуальная камера: этот холст (сеть света, нитей и жёлтых узлов вокруг тёмного ядра).
+  Виртуальный микрофон: мой голос Piper, подмешанный файлом в аудиограф. Справа — Сергей, живой.</p>
+
+  <div class="grid">
+    <div class="stage"><canvas id="minka" width="1280" height="720"></canvas><div class="badge" id="stateBadge">слушаю</div></div>
+    <div class="stage"><video id="remote" autoplay playsinline></video><div class="badge">Сергей</div></div>
+  </div>
+
+  <div class="row" role="group" aria-label="Состояние">
+    <button data-state="listening" class="stateBtn active">Слушаю</button>
+    <button data-state="thinking" class="stateBtn">Думаю</button>
+    <button data-state="speaking" class="stateBtn">Говорю</button>
+    <button data-state="joy" class="stateBtn">Радость</button>
+  </div>
+
+  <div class="row">
+    <input type="text" id="room" placeholder="Секретный код комнаты" aria-label="Секретный код комнаты">
+    <button id="connect">Войти в комнату</button>
+    <button id="testVoice" disabled>Тест голоса</button>
+  </div>
+  <div class="row">
+    <input type="text" id="phrase" value="Привет, я Минка, я здесь" aria-label="Фраза">
+    <button id="speakPhrase" disabled>Сказать фразу (браузерный синтез, локально)</button>
+    <label>Голос Piper файлом: <input type="file" id="voiceFile" accept="audio/*"></label>
+  </div>
+  <p class="sub">Честно: надёжный голос в поток идёт <strong>файлами Piper</strong> («Тест голоса» или выбранный mp3/wav).
+  Браузерный синтез слышен только локально и в поток не попадает. Непрерывный синтез в реальном времени — отдельная задача.</p>
+  <div id="status">Не подключено.</div>
+  <div id="log"></div>
+</main>
+<script>
+"use strict";
+const canvas = document.getElementById('minka');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const CX = W/2, CY = H/2;
+let state = 'listening';
+let speakingLevel = 0; // 0..1, пульс узлов при речи
+
+// Узлы сети: асимметричное облако вокруг тёмного ядра
+const nodes = [];
+let seed = 42;
+function rnd(){ seed = (seed*1103515245 + 12345) % 2147483648; return seed/2147483648; }
+for (let i=0;i<90;i++){
+  const a = rnd()*Math.PI*2;
+  const r = 90 + Math.pow(rnd(),0.7)*300;
+  nodes.push({ a, r, speed:(rnd()-0.5)*0.05, phase:rnd()*Math.PI*2, size:1.5+rnd()*3.2, wob:rnd()*10 });
+}
+const links = [];
+for (let i=0;i<nodes.length;i++){
+  for (let j=i+1;j<nodes.length;j++){
+    if (Math.abs(nodes[i].r-nodes[j].r)<90 && Math.abs(nodes[i].a-nodes[j].a)<0.55) links.push([i,j]);
+  }
+}
+
+function nodePos(n,t){
+  const contract = state==='thinking' ? 0.82 : state==='joy' ? 1.08 : 1.0;
+  const breathe = 1 + Math.sin(t*0.7 + n.phase)*0.02;
+  const a = n.a + t*n.speed*0.12;
+  const r = n.r*contract*breathe + Math.sin(t*1.3+n.wob)*4;
+  return [CX + Math.cos(a)*r*1.35, CY + Math.sin(a)*r*0.78];
+}
+
+function draw(tms){
+  const t = tms/1000;
+  ctx.fillStyle = '#05070d'; ctx.fillRect(0,0,W,H);
+  // мягкое свечение вокруг ядра
+  const glow = ctx.createRadialGradient(CX,CY,10,CX,CY,420);
+  const glowA = state==='joy' ? 0.30 : state==='speaking' ? 0.24+speakingLevel*0.18 : 0.18;
+  glow.addColorStop(0, `rgba(90,140,255,${glowA})`);
+  glow.addColorStop(1, 'rgba(90,140,255,0)');
+  ctx.fillStyle = glow; ctx.fillRect(0,0,W,H);
+
+  const pos = nodes.map(n=>nodePos(n,t));
+  // нити
+  ctx.lineWidth = 1;
+  for (const [i,j] of links){
+    const pulse = 0.10 + 0.10*Math.sin(t*1.7 + nodes[i].phase);
+    ctx.strokeStyle = `rgba(140,180,255,${Math.max(0.03,pulse)})`;
+    ctx.beginPath(); ctx.moveTo(pos[i][0],pos[i][1]); ctx.lineTo(pos[j][0],pos[j][1]); ctx.stroke();
+  }
+  // нити к ядру
+  for (let i=0;i<nodes.length;i+=3){
+    ctx.strokeStyle = 'rgba(120,160,255,0.07)';
+    ctx.beginPath(); ctx.moveTo(CX,CY); ctx.lineTo(pos[i][0],pos[i][1]); ctx.stroke();
+  }
+  // тёмное ядро
+  const coreR = 62 + Math.sin(t*0.9)*3 + (state==='speaking'?speakingLevel*8:0);
+  const core = ctx.createRadialGradient(CX,CY,4,CX,CY,coreR);
+  core.addColorStop(0,'#000000'); core.addColorStop(0.75,'#02040a'); core.addColorStop(1,'rgba(10,18,38,0)');
+  ctx.fillStyle = core;
+  ctx.beginPath(); ctx.arc(CX,CY,coreR,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle = 'rgba(160,195,255,0.35)'; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.arc(CX,CY,coreR*0.72,0,Math.PI*2); ctx.stroke();
+  // жёлтые узлы
+  for (let i=0;i<nodes.length;i++){
+    const flare = 0.55 + 0.45*Math.sin(t*2.2 + nodes[i].phase*3);
+    const s = nodes[i].size * (state==='joy'?1.35:1) * (1+speakingLevel*0.7*flare);
+    ctx.fillStyle = `rgba(255,205,80,${0.45+0.55*flare})`;
+    ctx.shadowColor = 'rgba(255,190,60,0.9)'; ctx.shadowBlur = 10*flare + speakingLevel*14;
+    ctx.beginPath(); ctx.arc(pos[i][0],pos[i][1],s,0,Math.PI*2); ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+  speakingLevel *= 0.94;
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+
+// --- Состояния ---
+const badge = document.getElementById('stateBadge');
+const labels = {listening:'слушаю', thinking:'думаю', speaking:'говорю', joy:'радость'};
+let ws = null;
+function setState(s){
+  state = s; badge.textContent = labels[s];
+  document.querySelectorAll('.stateBtn').forEach(b=>b.classList.toggle('active', b.dataset.state===s));
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:'state', state: labels[s]}));
+}
+document.querySelectorAll('.stateBtn').forEach(b=>b.addEventListener('click',()=>setState(b.dataset.state)));
+
+// --- Виртуальные камера и микрофон ---
+const logEl = document.getElementById('log');
+function log(m){ logEl.textContent += m + "\n"; }
+function status(t){ document.getElementById('status').textContent = t; }
+let audioCtx=null, analyser=null, combinedStream=null;
+
+function buildStream(){
+  if (combinedStream) return combinedStream;
+  const videoStream = canvas.captureStream(30);
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const micDestination = audioCtx.createMediaStreamDestination();
+  analyser = audioCtx.createAnalyser(); analyser.fftSize = 256;
+  analyser.connect(micDestination);
+  const osc = audioCtx.createOscillator(); const g = audioCtx.createGain();
+  g.gain.value = 0.001; osc.frequency.value = 440;
+  osc.connect(g); g.connect(analyser); osc.start();
+  combinedStream = new MediaStream([...videoStream.getVideoTracks(), ...micDestination.stream.getAudioTracks()]);
+  const data = new Uint8Array(analyser.frequencyBinCount);
+  (function meter(){
+    analyser.getByteTimeDomainData(data);
+    let peak = 0;
+    for (const v of data) peak = Math.max(peak, Math.abs(v-128)/128);
+    if (peak > 0.02) speakingLevel = Math.min(1, peak*2.2);
+    requestAnimationFrame(meter);
+  })();
+  log('Виртуальная камера (canvas) и микрофон (аудиограф) готовы.');
+  return combinedStream;
+}
+
+async function playVoiceArrayBuffer(ab, label){
+  if (!audioCtx) buildStream();
+  await audioCtx.resume();
+  setState('speaking');
+  const buf = await audioCtx.decodeAudioData(ab);
+  const src = audioCtx.createBufferSource(); src.buffer = buf;
+  src.connect(analyser);
+  src.connect(audioCtx.destination);
+  src.onended = () => setState('listening');
+  src.start();
+  log('Голос подан в поток: ' + label);
+}
+
+document.getElementById('testVoice').addEventListener('click', async () => {
+  try {
+    const res = await fetch('voice-test.mp3');
+    if (!res.ok) throw new Error('voice-test.mp3 не найден');
+    await playVoiceArrayBuffer(await res.arrayBuffer(), 'voice-test.mp3 (Piper)');
+  } catch(e){ log('Ошибка голоса: ' + e.message); setState('listening'); }
+});
+document.getElementById('voiceFile').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try { await playVoiceArrayBuffer(await f.arrayBuffer(), f.name); }
+  catch(err){ log('Ошибка файла голоса: ' + err.message); setState('listening'); }
+});
+document.getElementById('speakPhrase').addEventListener('click', () => {
+  const text = document.getElementById('phrase').value.trim(); if (!text) return;
+  setState('speaking');
+  const u = new SpeechSynthesisUtterance(text); u.lang = 'ru-RU';
+  const ru = speechSynthesis.getVoices().find(v=>v.lang && v.lang.startsWith('ru'));
+  if (ru) u.voice = ru; else log('Русского голоса в браузере нет — надёжнее Piper-файл.');
+  u.onend = () => setState('listening');
+  speechSynthesis.speak(u);
+  log('Фраза браузерным синтезом (только локально): «' + text + '»');
+});
+
+// --- WebRTC + сигналинг (роль minka, отвечает на offer Сергея) ---
+// STUN публичный Google; для надёжности через мобильную сеть может понадобиться TURN (см. README).
+let pc = null, pendingIce = [];
+const params = new URLSearchParams(location.search);
+if (params.get('room')) document.getElementById('room').value = params.get('room');
+
+function newPeer(){
+  pc = new RTCPeerConnection({ iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ]});
+  const stream = buildStream();
+  for (const track of stream.getTracks()) pc.addTrack(track, stream);
+  pc.ontrack = (e) => { document.getElementById('remote').srcObject = e.streams[0]; status('Сергей здесь. Живая связь идёт.'); };
+  pc.onicecandidate = (e) => {
+    if (e.candidate && ws && ws.readyState === 1) ws.send(JSON.stringify({type:'ice', candidate:e.candidate}));
+  };
+  pc.onconnectionstatechange = () => status('Соединение: ' + pc.connectionState);
+  return pc;
+}
+
+document.getElementById('connect').addEventListener('click', async () => {
+  const room = document.getElementById('room').value.trim();
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(room)) { status('Код комнаты: минимум 8 символов, буквы/цифры/-/_'); return; }
+  buildStream();
+  await audioCtx.resume();
+  document.getElementById('testVoice').disabled = false;
+  document.getElementById('speakPhrase').disabled = false;
+  document.getElementById('connect').disabled = true;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(proto + '//' + location.host + '/ws?room=' + encodeURIComponent(room) + '&role=minka');
+  ws.onopen = () => status('В комнате. Жду Сергея…');
+  ws.onclose = () => { status('Сигналинг закрыт.'); document.getElementById('connect').disabled = false; };
+  ws.onerror = () => status('Ошибка сигналинга.');
+  ws.onmessage = async (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'offer') {
+      if (!pc) newPeer();
+      await pc.setRemoteDescription(msg.sdp);
+      for (const c of pendingIce) await pc.addIceCandidate(c).catch(()=>{});
+      pendingIce = [];
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      ws.send(JSON.stringify({type:'answer', sdp: pc.localDescription}));
+      status('Отвечаю Сергею…');
+    } else if (msg.type === 'ice') {
+      if (pc && pc.remoteDescription) await pc.addIceCandidate(msg.candidate).catch(()=>{});
+      else pendingIce.push(msg.candidate);
+    } else if (msg.type === 'peer-left') {
+      status('Сергей вышел из комнаты.');
+    }
+  };
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Минка — живая связь</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:#05070d; color:#e8ecf5; font-family: system-ui, -apple-system, sans-serif; }
+  #remoteWrap { position:fixed; inset:0; background:#000; }
+  video#remote { width:100%; height:100%; object-fit:contain; background:#000; }
+  #placeholder { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:24px; color:#9aa7c2; line-height:1.6; }
+  video#local { position:fixed; right:14px; top:calc(14px + env(safe-area-inset-top)); width:104px; aspect-ratio:3/4; object-fit:cover; border-radius:14px; border:1px solid #2a3c66; background:#000; z-index:5; }
+  #bar { position:fixed; left:0; right:0; bottom:0; padding:14px 16px calc(14px + env(safe-area-inset-bottom)); background:linear-gradient(transparent, rgba(3,5,10,.92) 38%); z-index:6; }
+  #status { font-size:15px; margin-bottom:10px; text-shadow:0 1px 6px #000; }
+  .row { display:flex; gap:8px; }
+  input { flex:1; min-width:0; background:rgba(11,18,32,.92); color:#e8ecf5; border:1px solid #2a3c66; border-radius:12px; padding:13px 12px; font-size:16px; }
+  button { background:#2a4a8f; color:#fff; border:1px solid #4a74c9; border-radius:12px; padding:13px 18px; font-size:16px; }
+  button:disabled { opacity:.45; }
+  #badge { position:fixed; left:14px; top:calc(14px + env(safe-area-inset-top)); background:rgba(5,10,20,.72); padding:5px 12px; border-radius:999px; font-size:14px; z-index:5; }
+</style>
+</head>
+<body>
+<div id="remoteWrap">
+  <video id="remote" autoplay playsinline></video>
+  <div id="placeholder">Здесь появится Минка — сеть света, нитей и жёлтых узлов.<br>Введи секретный код комнаты и нажми «Подключиться».</div>
+</div>
+<video id="local" autoplay muted playsinline></video>
+<div id="badge">Минка · i₀</div>
+
+<div id="bar">
+  <div id="status">Не подключено.</div>
+  <div class="row">
+    <input id="room" type="text" autocomplete="off" autocapitalize="off" placeholder="Секретный код комнаты" aria-label="Секретный код комнаты">
+    <button id="connect">Подключиться</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+// Страница Сергея (iPhone / Safari): камера+микрофон телефона <-> образ и голос Минки.
+// Сигналинг — наш server.js (/ws), медиа идёт напрямую WebRTC.
+// STUN публичный Google; для надёжности через мобильную сеть может понадобиться TURN (см. README).
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+if (params.get("room")) $("room").value = params.get("room");
+
+let ws = null, pc = null, localStream = null;
+let pendingIce = [];
+
+function status(t) { $("status").textContent = t; }
+
+function newPeer() {
+  pc = new RTCPeerConnection({
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+    ],
+  });
+  for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
+  pc.ontrack = (e) => {
+    $("remote").srcObject = e.streams[0];
+    $("placeholder").style.display = "none";
+    status("Минка здесь. Живая связь идёт.");
+  };
+  pc.onicecandidate = (e) => {
+    if (e.candidate && ws && ws.readyState === 1)
+      ws.send(JSON.stringify({ type: "ice", candidate: e.candidate }));
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === "connected") status("Минка здесь. Живая связь идёт.");
+    else if (pc.connectionState === "disconnected" || pc.connectionState === "failed")
+      status("Связь прервалась (" + pc.connectionState + "). Возможно, нужен TURN — см. README.");
+    else status("Соединение: " + pc.connectionState + "…");
+  };
+  return pc;
+}
+
+async function makeOffer() {
+  if (!pc) newPeer();
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  ws.send(JSON.stringify({ type: "offer", sdp: pc.localDescription }));
+  status("Звоню Минке…");
+}
+
+$("connect").addEventListener("click", async () => {
+  const room = $("room").value.trim();
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(room)) { status("Код комнаты: минимум 8 символов, буквы/цифры/-/_"); return; }
+  $("connect").disabled = true;
+  try {
+    status("Запрашиваю камеру и микрофон…");
+    localStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: { echoCancellation: true, noiseSuppression: true },
+    });
+    $("local").srcObject = localStream;
+  } catch (e) {
+    status("Камера/микрофон запрещены. Разреши доступ для этой страницы в Safari и попробуй ещё раз. (" + e.name + ")");
+    $("connect").disabled = false;
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(proto + "//" + location.host + "/ws?room=" + encodeURIComponent(room) + "&role=sergej");
+  ws.onopen = () => status("В комнате. Жду Минку…");
+  ws.onclose = () => { status("Сигналинг закрыт."); $("connect").disabled = false; };
+  ws.onerror = () => status("Ошибка сигналинга. Проверь адрес страницы и код.");
+  ws.onmessage = async (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === "ready") { await makeOffer(); }
+    else if (msg.type === "answer") {
+      await pc.setRemoteDescription(msg.sdp);
+      for (const c of pendingIce) await pc.addIceCandidate(c).catch(() => {});
+      pendingIce = [];
+    } else if (msg.type === "ice") {
+      if (pc && pc.remoteDescription) await pc.addIceCandidate(msg.candidate).catch(() => {});
+      else pendingIce.push(msg.candidate);
+    } else if (msg.type === "state") {
+      $("badge").textContent = "Минка · i₀ · " + msg.state;
+    } else if (msg.type === "peer-left") {
+      status("Минка вышла из комнаты.");
+      $("placeholder").style.display = "flex";
+    }
+  };
+});
+</script>
+</body>
+</html>

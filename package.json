@@ -1,0 +1,1 @@
+{"description":"Собственная страница Минки: WebRTC живая связь Сергей <-> Минка, сигналинг на чистом Node.js без зависимостей","engines":{"node":">=18"},"main":"server.js","name":"minka-live","private":true,"scripts":{"start":"node server.js"},"version":"0.2.0"}
