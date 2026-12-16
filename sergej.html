@@ -46,6 +46,9 @@
 // (НЕ secret key!). Либо передать в ссылке: ?turnApp=ИМЯ&turnKey=КЛЮЧ
 // (apiKey credential-scoped, Metered разрешает его во фронтенде).
 const TURN_CONFIG = { meteredApp: "", meteredApiKey: "" }; // <-- СЮДА
+// v6: статичные креды credential из дашборда Metered (username/password).
+// Родитель вписывает значения одной правкой sed; пустые = статичный TURN выключен.
+const TURN_STATIC = { username: "d38302f0ffa2844026e88789", credential: "5B5pH0U2iim/cgqf" }; // <-- СЮДА username/password
 // =====================================================================
 // Страница Сергея (iPhone / Safari): камера+микрофон телефона <-> образ и голос Минки.
 // Сигналинг — наш server.js (/ws), медиа идёт напрямую WebRTC.
@@ -107,11 +110,39 @@ let iceServersCache = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
 ];
+function staticTurnServers() {
+  const username = (TURN_STATIC.username || "").trim();
+  const credential = (TURN_STATIC.credential || "").trim();
+  if (!username || !credential) return [];
+  return [
+    { urls: "stun:stun.relay.metered.ca:80" },
+    { urls: "turn:global.relay.metered.ca:80", username, credential },
+    { urls: "turn:global.relay.metered.ca:80?transport=tcp", username, credential },
+    { urls: "turn:global.relay.metered.ca:443", username, credential },
+    { urls: "turns:global.relay.metered.ca:443?transport=tcp", username, credential },
+  ];
+}
+function mergeIceServers(extra) {
+  const seen = new Set();
+  iceServersCache = [...iceServersCache, ...extra].filter((s) => {
+    const u = JSON.stringify(s && s.urls);
+    if (!s || !s.urls || seen.has(u)) return false;
+    seen.add(u); return true;
+  });
+}
 async function buildIceServers() {
   const q = new URLSearchParams(location.search);
   const app = (q.get("turnApp") || TURN_CONFIG.meteredApp || "").trim();
   const key = (q.get("turnKey") || TURN_CONFIG.meteredApiKey || "").trim();
-  if (!app || !key) { turnStatus = "не настроен (нет metered apiKey)"; return iceServersCache; }
+  const staticServers = staticTurnServers();
+  if (staticServers.length) {
+    mergeIceServers(staticServers);
+    turnStatus = "metered static (" + staticServers.length + " записей)";
+  }
+  if (!app || !key) {
+    if (!staticServers.length) turnStatus = "не настроен (нет metered apiKey и статичных кред)";
+    return iceServersCache;
+  }
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 6000);
@@ -122,15 +153,12 @@ async function buildIceServers() {
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const fetched = await resp.json();
     if (!Array.isArray(fetched) || !fetched.length) throw new Error("пустой ответ");
-    const seen = new Set();
-    iceServersCache = [...iceServersCache, ...fetched].filter((s) => {
-      const u = JSON.stringify(s && s.urls);
-      if (!s || !s.urls || seen.has(u)) return false;
-      seen.add(u); return true;
-    });
-    turnStatus = "metered (" + fetched.length + " записей)";
+    mergeIceServers(fetched);
+    turnStatus = "metered (" + fetched.length + " записей" + (staticServers.length ? " + static" : "") + ")";
   } catch (e) {
-    turnStatus = "metered ОШИБКА: " + e.message;
+    turnStatus = staticServers.length
+      ? "metered static (" + staticServers.length + " записей), api ОШИБКА: " + e.message
+      : "metered ОШИБКА: " + e.message;
   }
   return iceServersCache;
 }
