@@ -86,10 +86,12 @@ server.on("upgrade", (req, socket) => {
 
   let room = rooms.get(roomCode);
   if (!room) { room = { sergej: null, minka: null }; rooms.set(roomCode, room); }
-  if (room[role] && !room[role].closed) {
-    // Роль уже занята — не пускаем третьего и не выкидываем своего.
-    socket.write("HTTP/1.1 409 Conflict\r\n\r\n"); socket.destroy(); return;
-  }
+  // Роль НЕ блокируем: новое соединение той же роли заменяет старое.
+  // Причина бага 2026-12-16: после обрыва (мобильная сеть / прокси Render)
+  // старое соединение могло остаться «полуоткрытым» — close не приходил,
+  // conn.closed был false, и сервер отвечал 409 на каждое переподключение
+  // («Сигналинг закрыт» сразу после перезагрузки страницы).
+  const replaced = room[role] && !room[role].closed ? room[role] : null;
 
   const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
   socket.write(
@@ -102,7 +104,15 @@ server.on("upgrade", (req, socket) => {
   const conn = new WSConnection(socket);
   conn.role = role;
   conn.roomCode = roomCode;
+  // Сначала ставим новое соединение в комнату, потом закрываем старое:
+  // его onClose увидит r[role] !== conn и не сбросит новую роль
+  // и не отправит партнёру ложный peer-left.
   room[role] = conn;
+  if (replaced) {
+    console.log(`[ws] ${roomCode} ${role}: старое соединение заменено новым`);
+    replaced.close(4001, "replaced");
+  }
+  console.log(`[ws] ${roomCode} ${role}: подключился`);
 
   const peerRole = role === "sergej" ? "minka" : "sergej";
   sendJSON(conn, { type: "joined", role, peerPresent: !!room[peerRole] });
@@ -116,14 +126,20 @@ server.on("upgrade", (req, socket) => {
     let msg;
     try { msg = JSON.parse(text); } catch { return; }
     if (!msg || typeof msg.type !== "string") return;
+    // Прикладной keepalive от страниц (браузерный JS не умеет WS ping-фреймы):
+    // отвечаем pong и НЕ пересылаем партнёру.
+    if (msg.type === "ping") { sendJSON(conn, { type: "pong" }); return; }
     const allowed = ["offer", "answer", "ice", "state", "chat", "bye"];
     if (!allowed.includes(msg.type)) return;
     msg.from = role;
     const r = rooms.get(roomCode);
-    if (r) sendJSON(r[peerRole], msg);
+    // Пересылаем, только если это соединение всё ещё текущее для роли
+    // (заменённое старое не должно вмешиваться).
+    if (r && r[role] === conn) sendJSON(r[peerRole], msg);
   };
 
   conn.onClose = () => {
+    console.log(`[ws] ${roomCode} ${role}: отключился`);
     const r = rooms.get(roomCode);
     if (r && r[role] === conn) {
       r[role] = null;
@@ -143,11 +159,23 @@ class WSConnection {
     this.fragmentBytes = 0;
     this.onMessage = null;
     this.onClose = null;
-    socket.on("data", (chunk) => this._onData(chunk));
+    this.isAlive = true; // был ли pong/данные с прошлого ping
+    socket.setTimeout(0); // таймаут держим сами через ping/pong, не через TCP
+    socket.on("data", (chunk) => { this.isAlive = true; this._onData(chunk); });
+    socket.on("end", () => { try { socket.end(); } catch {} this._finish(); });
     socket.on("close", () => this._finish());
     socket.on("error", () => this._finish());
-    // ping каждые 30 c, чтобы мобильная сеть не рвала тишину
-    this.pingTimer = setInterval(() => { if (!this.closed) this._sendFrame(0x9, Buffer.alloc(0)); }, 30000);
+    // Keepalive каждые 25 c: ping партнёру + проверка pong.
+    // Если за 25 c не было ни pong, ни данных — соединение полуоткрытое
+    // (мобильная сеть/прокси оборвали молча): принудительно закрываем,
+    // чтобы роль освободилась, а не висела занятой навсегда.
+    this.pingTimer = setInterval(() => {
+      if (this.closed) return;
+      if (!this.isAlive) { this.terminate(); return; }
+      this.isAlive = false;
+      this._sendFrame(0x9, Buffer.alloc(0));
+    }, 25000);
+    if (this.pingTimer.unref) this.pingTimer.unref();
   }
 
   _onData(chunk) {
@@ -197,8 +225,8 @@ class WSConnection {
       this._finish();
       return;
     }
-    if (opcode === 0x9) { this._sendFrame(0xa, payload); return; } // ping -> pong
-    if (opcode === 0xa) return; // pong
+    if (opcode === 0x9) { this.isAlive = true; this._sendFrame(0xa, payload); return; } // ping -> pong
+    if (opcode === 0xa) { this.isAlive = true; return; } // pong
     if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
       this.fragments.push(payload);
       this.fragmentBytes += payload.length;
@@ -231,12 +259,21 @@ class WSConnection {
 
   sendText(text) { this._sendFrame(0x1, Buffer.from(text, "utf8")); }
 
-  close(code) {
+  close(code, reason) {
     if (this.closed) return;
-    const payload = Buffer.alloc(2);
+    const reasonBuf = reason ? Buffer.from(String(reason), "utf8").subarray(0, 100) : Buffer.alloc(0);
+    const payload = Buffer.alloc(2 + reasonBuf.length);
     payload.writeUInt16BE(code || 1000, 0);
+    reasonBuf.copy(payload, 2);
     this._sendFrame(0x8, payload);
-    this.socket.end();
+    try { this.socket.end(); } catch {}
+    this._finish();
+  }
+
+  // Жёсткое закрытие полуоткрытого соединения (нет pong): без close-фрейма.
+  terminate() {
+    if (this.closed) return;
+    try { this.socket.destroy(); } catch {}
     this._finish();
   }
 

@@ -215,56 +215,142 @@ document.getElementById('speakPhrase').addEventListener('click', () => {
 
 // --- WebRTC + сигналинг (роль minka, отвечает на offer Сергея) ---
 // STUN публичный Google; для надёжности через мобильную сеть может понадобиться TURN (см. README).
+// v2 (2026-12-16, после живого теста): автопереподключение сигналинга с backoff,
+// свежий RTCPeerConnection при повторном входе партнёра, keepalive ping,
+// честный статус ICE в статус и журнал.
 let pc = null, pendingIce = [];
+let wsRoom = "";
+let wantConnected = false;
+let reconnectDelay = 1000;
+let reconnectTimer = null;
+let pingTimer = null, lastPongAt = 0;
 const params = new URLSearchParams(location.search);
 if (params.get('room')) document.getElementById('room').value = params.get('room');
+
+function iceStatus(){
+  if (!pc) return '';
+  return ' · ICE: ' + pc.iceConnectionState + ' · связь: ' + pc.connectionState;
+}
+
+function resetPeer(){
+  if (pc) { try { pc.close(); } catch(e){} pc = null; }
+  pendingIce = [];
+  document.getElementById('remote').srcObject = null;
+}
 
 function newPeer(){
   pc = new RTCPeerConnection({ iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    // TURN сюда одной строкой, если медиа не пойдёт через мобильную сеть:
+    // { urls: 'turn:...', username: '...', credential: '...' },
   ]});
   const stream = buildStream();
   for (const track of stream.getTracks()) pc.addTrack(track, stream);
-  pc.ontrack = (e) => { document.getElementById('remote').srcObject = e.streams[0]; status('Сергей здесь. Живая связь идёт.'); };
+  pc.ontrack = (e) => {
+    document.getElementById('remote').srcObject = e.streams[0];
+    status('Получаю поток Сергея…' + iceStatus());
+  };
+  document.getElementById('remote').onplaying = () => {
+    if (document.getElementById('remote').videoWidth > 0)
+      status('Сергей здесь. Живая связь идёт.' + iceStatus());
+  };
   pc.onicecandidate = (e) => {
     if (e.candidate && ws && ws.readyState === 1) ws.send(JSON.stringify({type:'ice', candidate:e.candidate}));
   };
-  pc.onconnectionstatechange = () => status('Соединение: ' + pc.connectionState);
+  pc.oniceconnectionstatechange = () => {
+    log('ICE: ' + pc.iceConnectionState);
+    status('Соединение с Сергеем…' + iceStatus());
+  };
+  pc.onconnectionstatechange = () => {
+    log('Связь: ' + pc.connectionState);
+    if (pc.connectionState === 'connected') status('Сергей здесь. Живая связь идёт.' + iceStatus());
+    else if (pc.connectionState === 'failed')
+      status('Связь не установилась' + iceStatus() + '. Возможно, нужен TURN — см. README.');
+    else status('Соединение…' + iceStatus());
+  };
   return pc;
 }
 
-document.getElementById('connect').addEventListener('click', async () => {
-  const room = document.getElementById('room').value.trim();
-  if (!/^[A-Za-z0-9_-]{8,128}$/.test(room)) { status('Код комнаты: минимум 8 символов, буквы/цифры/-/_'); return; }
-  buildStream();
-  await audioCtx.resume();
-  document.getElementById('testVoice').disabled = false;
-  document.getElementById('speakPhrase').disabled = false;
-  document.getElementById('connect').disabled = true;
+function startPing(){
+  stopPing();
+  lastPongAt = Date.now();
+  pingTimer = setInterval(() => {
+    if (!ws || ws.readyState !== 1) return;
+    if (Date.now() - lastPongAt > 70000) { log('Сигналинг молчит >70 c, переподключаюсь.'); try { ws.close(); } catch(e){} return; }
+    ws.send(JSON.stringify({type:'ping'}));
+  }, 25000);
+}
+function stopPing(){ if (pingTimer) { clearInterval(pingTimer); pingTimer = null; } }
+
+function connectSignaling(){
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(proto + '//' + location.host + '/ws?room=' + encodeURIComponent(room) + '&role=minka');
-  ws.onopen = () => status('В комнате. Жду Сергея…');
-  ws.onclose = () => { status('Сигналинг закрыт.'); document.getElementById('connect').disabled = false; };
-  ws.onerror = () => status('Ошибка сигналинга.');
+  ws = new WebSocket(proto + '//' + location.host + '/ws?room=' + encodeURIComponent(wsRoom) + '&role=minka');
+  ws.onopen = () => {
+    reconnectDelay = 1000;
+    status('В комнате. Жду Сергея…');
+    log('Сигналинг подключён.');
+    startPing();
+    setState(state); // показать Сергею текущее состояние
+  };
+  ws.onclose = (ev) => {
+    stopPing();
+    if (ev.code === 4001) {
+      wantConnected = false;
+      status('Эта страница открыта ещё в одной вкладке — связь там. Здесь отключено.');
+      log('Соединение заменено новым (4001), не переподключаюсь.');
+      document.getElementById('connect').disabled = false;
+      return;
+    }
+    if (!wantConnected) { status('Сигналинг закрыт.'); document.getElementById('connect').disabled = false; return; }
+    status('Сигналинг оборвался. Переподключаюсь через ' + Math.round(reconnectDelay/1000) + ' c…');
+    log('Сигналинг закрыт (код ' + ev.code + '), переподключение через ' + reconnectDelay + ' мс.');
+    reconnectTimer = setTimeout(connectSignaling, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+  };
+  ws.onerror = () => { /* onclose следом переподключит */ };
   ws.onmessage = async (ev) => {
+    lastPongAt = Date.now();
     const msg = JSON.parse(ev.data);
-    if (msg.type === 'offer') {
-      if (!pc) newPeer();
+    if (msg.type === 'pong') { return; }
+    else if (msg.type === 'joined') {
+      resetPeer(); // мы (пере)вошли: старая медиа-сессия мертва
+      status(msg.peerPresent ? 'Сергей в комнате, жду его звонка…' : 'В комнате. Жду Сергея…');
+    }
+    else if (msg.type === 'peer-joined') {
+      resetPeer(); // Сергей (пере)вошёл со свежим PeerConnection и сделает новый offer
+      status('Сергей вошёл в комнату, жду его звонка…');
+    }
+    else if (msg.type === 'offer') {
+      if (!pc || pc.connectionState === 'closed' || pc.connectionState === 'failed') { resetPeer(); newPeer(); }
       await pc.setRemoteDescription(msg.sdp);
       for (const c of pendingIce) await pc.addIceCandidate(c).catch(()=>{});
       pendingIce = [];
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       ws.send(JSON.stringify({type:'answer', sdp: pc.localDescription}));
-      status('Отвечаю Сергею…');
+      status('Отвечаю Сергею…' + iceStatus());
     } else if (msg.type === 'ice') {
       if (pc && pc.remoteDescription) await pc.addIceCandidate(msg.candidate).catch(()=>{});
       else pendingIce.push(msg.candidate);
     } else if (msg.type === 'peer-left') {
-      status('Сергей вышел из комнаты.');
+      status('Сергей вышел из комнаты. Жду его возвращения…');
+      resetPeer();
     }
   };
+}
+
+document.getElementById('connect').addEventListener('click', async () => {
+  const room = document.getElementById('room').value.trim();
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(room)) { status('Код комнаты: минимум 8 символов, буквы/цифры/-/_'); return; }
+  wsRoom = room;
+  wantConnected = true;
+  buildStream();
+  await audioCtx.resume();
+  document.getElementById('testVoice').disabled = false;
+  document.getElementById('speakPhrase').disabled = false;
+  document.getElementById('connect').disabled = true;
+  connectSignaling();
 });
 </script>
 </body>

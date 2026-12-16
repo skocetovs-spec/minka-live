@@ -41,75 +41,150 @@
 // Страница Сергея (iPhone / Safari): камера+микрофон телефона <-> образ и голос Минки.
 // Сигналинг — наш server.js (/ws), медиа идёт напрямую WebRTC.
 // STUN публичный Google; для надёжности через мобильную сеть может понадобиться TURN (см. README).
+//
+// v2 (2026-12-16, после живого теста): автопереподключение сигналинга с backoff,
+// свежий RTCPeerConnection при повторном входе партнёра, keepalive ping,
+// честный статус ICE, ICE restart при обрыве медиа.
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 if (params.get("room")) $("room").value = params.get("room");
 
 let ws = null, pc = null, localStream = null;
 let pendingIce = [];
+let roomCode = "";
+let wantConnected = false;   // пользователь нажал «Подключиться» и не выходил
+let reconnectDelay = 1000;   // backoff: 1с -> 2 -> 4 -> ... -> 30с
+let reconnectTimer = null;
+let pingTimer = null, lastPongAt = 0;
+let makingOffer = false;
+let iceRestartTried = false;
 
 function status(t) { $("status").textContent = t; }
+function iceStatus() {
+  if (!pc) return "";
+  return " · ICE: " + pc.iceConnectionState + " · связь: " + pc.connectionState;
+}
+
+function resetPeer() {
+  if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+  pendingIce = [];
+  makingOffer = false;
+  iceRestartTried = false;
+  $("remote").srcObject = null;
+  $("placeholder").style.display = "flex";
+}
 
 function newPeer() {
   pc = new RTCPeerConnection({
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
+      // TURN сюда одной строкой, если медиа не пойдёт через мобильную сеть:
+      // { urls: "turn:...", username: "...", credential: "..." },
     ],
   });
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
   pc.ontrack = (e) => {
+    // ontrack ещё не значит «видео идёт»: честно ждём первые кадры (onplaying).
     $("remote").srcObject = e.streams[0];
-    $("placeholder").style.display = "none";
-    status("Минка здесь. Живая связь идёт.");
+    status("Получаю поток Минки…" + iceStatus());
+  };
+  $("remote").onplaying = () => {
+    if ($("remote").videoWidth > 0) {
+      $("placeholder").style.display = "none";
+      status("Минка здесь. Живая связь идёт." + iceStatus());
+    }
   };
   pc.onicecandidate = (e) => {
     if (e.candidate && ws && ws.readyState === 1)
       ws.send(JSON.stringify({ type: "ice", candidate: e.candidate }));
   };
+  pc.oniceconnectionstatechange = () => {
+    status("Соединение с Минкой…" + iceStatus());
+    if ((pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed") && !iceRestartTried) {
+      iceRestartTried = true;
+      status("Медиа прервалось, пробую ICE restart…" + iceStatus());
+      setTimeout(() => { if (pc && wantConnected) makeOffer(true).catch(() => {}); }, 1500);
+    }
+  };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === "connected") status("Минка здесь. Живая связь идёт.");
-    else if (pc.connectionState === "disconnected" || pc.connectionState === "failed")
-      status("Связь прервалась (" + pc.connectionState + "). Возможно, нужен TURN — см. README.");
-    else status("Соединение: " + pc.connectionState + "…");
+    if (pc.connectionState === "connected") status("Минка здесь. Живая связь идёт." + iceStatus());
+    else if (pc.connectionState === "failed")
+      status("Связь не установилась" + iceStatus() + ". Возможно, нужен TURN — см. README.");
+    else status("Соединение…" + iceStatus());
   };
   return pc;
 }
 
-async function makeOffer() {
-  if (!pc) newPeer();
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  ws.send(JSON.stringify({ type: "offer", sdp: pc.localDescription }));
-  status("Звоню Минке…");
+async function makeOffer(iceRestart) {
+  if (!ws || ws.readyState !== 1 || makingOffer) return;
+  if (!pc || pc.connectionState === "closed" || pc.connectionState === "failed") { resetPeer(); newPeer(); }
+  makingOffer = true;
+  try {
+    const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+    await pc.setLocalDescription(offer);
+    ws.send(JSON.stringify({ type: "offer", sdp: pc.localDescription }));
+    status("Звоню Минке…" + iceStatus());
+  } finally { makingOffer = false; }
 }
 
-$("connect").addEventListener("click", async () => {
-  const room = $("room").value.trim();
-  if (!/^[A-Za-z0-9_-]{8,128}$/.test(room)) { status("Код комнаты: минимум 8 символов, буквы/цифры/-/_"); return; }
-  $("connect").disabled = true;
-  try {
-    status("Запрашиваю камеру и микрофон…");
-    localStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
-      audio: { echoCancellation: true, noiseSuppression: true },
-    });
-    $("local").srcObject = localStream;
-  } catch (e) {
-    status("Камера/микрофон запрещены. Разреши доступ для этой страницы в Safari и попробуй ещё раз. (" + e.name + ")");
-    $("connect").disabled = false;
-    return;
-  }
+function startPing() {
+  stopPing();
+  lastPongAt = Date.now();
+  pingTimer = setInterval(() => {
+    if (!ws || ws.readyState !== 1) return;
+    // Watchdog: сервер молчит >70 c — соединение полуоткрытое, рвём сами,
+    // сработает автопереподключение.
+    if (Date.now() - lastPongAt > 70000) { try { ws.close(); } catch (e) {} return; }
+    ws.send(JSON.stringify({ type: "ping" }));
+  }, 25000);
+}
+function stopPing() { if (pingTimer) { clearInterval(pingTimer); pingTimer = null; } }
+
+function connectSignaling() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(proto + "//" + location.host + "/ws?room=" + encodeURIComponent(room) + "&role=sergej");
-  ws.onopen = () => status("В комнате. Жду Минку…");
-  ws.onclose = () => { status("Сигналинг закрыт."); $("connect").disabled = false; };
-  ws.onerror = () => status("Ошибка сигналинга. Проверь адрес страницы и код.");
+  ws = new WebSocket(proto + "//" + location.host + "/ws?room=" + encodeURIComponent(roomCode) + "&role=sergej");
+  ws.onopen = () => {
+    reconnectDelay = 1000;
+    status("В комнате. Жду Минку…");
+    startPing();
+  };
+  ws.onclose = (ev) => {
+    stopPing();
+    if (ev.code === 4001) {
+      // Нас заменило новое соединение той же роли (другая вкладка/перезагрузка).
+      // Не переподключаемся, иначе две вкладки будут выкидывать друг друга по кругу.
+      wantConnected = false;
+      status("Эта страница открыта ещё в одной вкладке — связь там. Здесь отключено.");
+      $("connect").disabled = false;
+      return;
+    }
+    if (!wantConnected) { status("Сигналинг закрыт."); $("connect").disabled = false; return; }
+    status("Сигналинг оборвался. Переподключаюсь через " + Math.round(reconnectDelay / 1000) + " c…");
+    reconnectTimer = setTimeout(connectSignaling, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+  };
+  ws.onerror = () => { /* onclose следом всё объяснит и переподключит */ };
   ws.onmessage = async (ev) => {
+    lastPongAt = Date.now();
     const msg = JSON.parse(ev.data);
-    if (msg.type === "ready") { await makeOffer(); }
+    if (msg.type === "pong") { return; }
+    else if (msg.type === "joined") {
+      // Мы (пере)вошли: старая медиа-сессия мертва, начинаем с чистого листа.
+      // Если Минка уже в комнате, следом придёт ready -> offer.
+      resetPeer();
+      status(msg.peerPresent ? "Минка в комнате, звоню…" : "В комнате. Жду Минку…");
+    }
+    else if (msg.type === "peer-joined") {
+      // Минка (пере)вошла: её PeerConnection свежий, наш старый ей не пара.
+      // Сбрасываем свой; следом сервер пришлёт ready -> сделаем новый offer.
+      resetPeer();
+      status("Минка вошла в комнату, звоню…");
+    }
+    else if (msg.type === "ready") { await makeOffer(false); }
     else if (msg.type === "answer") {
-      await pc.setRemoteDescription(msg.sdp);
+      if (!pc) return;
+      await pc.setRemoteDescription(msg.sdp).catch(() => {});
       for (const c of pendingIce) await pc.addIceCandidate(c).catch(() => {});
       pendingIce = [];
     } else if (msg.type === "ice") {
@@ -118,10 +193,34 @@ $("connect").addEventListener("click", async () => {
     } else if (msg.type === "state") {
       $("badge").textContent = "Минка · i₀ · " + msg.state;
     } else if (msg.type === "peer-left") {
-      status("Минка вышла из комнаты.");
-      $("placeholder").style.display = "flex";
+      status("Минка вышла из комнаты. Жду её возвращения…");
+      resetPeer();
     }
   };
+}
+
+$("connect").addEventListener("click", async () => {
+  const room = $("room").value.trim();
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(room)) { status("Код комнаты: минимум 8 символов, буквы/цифры/-/_"); return; }
+  roomCode = room;
+  wantConnected = true;
+  $("connect").disabled = true;
+  if (!localStream || localStream.getTracks().some((t) => t.readyState === "ended")) {
+    try {
+      status("Запрашиваю камеру и микрофон…");
+      localStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: { echoCancellation: true, noiseSuppression: true },
+      });
+      $("local").srcObject = localStream;
+    } catch (e) {
+      status("Камера/микрофон запрещены. Разреши доступ для этой страницы в Safari и попробуй ещё раз. (" + e.name + ")");
+      $("connect").disabled = false;
+      wantConnected = false;
+      return;
+    }
+  }
+  connectSignaling();
 });
 </script>
 </body>
