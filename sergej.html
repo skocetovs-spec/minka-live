@@ -49,6 +49,10 @@ const TURN_CONFIG = { meteredApp: "", meteredApiKey: "" }; // <-- СЮДА
 // v6: статичные креды credential из дашборда Metered (username/password).
 // Родитель вписывает значения одной правкой sed; пустые = статичный TURN выключен.
 const TURN_STATIC = { username: "d38302f0ffa2844026e88789", credential: "5B5pH0U2iim/cgqf" }; // <-- СЮДА username/password
+const BUILD = 202612170010; // версия страницы: сервер не пускает старые вкладки поверх новой
+const TAB_SID = (() => { try { let s = sessionStorage.getItem("minka-sid");
+  if (!s) { s = Math.random().toString(36).slice(2) + Date.now().toString(36); sessionStorage.setItem("minka-sid", s); }
+  return s; } catch (e) { return Math.random().toString(36).slice(2); } })();
 // =====================================================================
 // Страница Сергея (iPhone / Safari): камера+микрофон телефона <-> образ и голос Минки.
 // Сигналинг — наш server.js (/ws), медиа идёт напрямую WebRTC.
@@ -69,7 +73,7 @@ let ws = null, pc = null, localStream = null;
 let pendingIce = [];
 let roomCode = "";
 let wantConnected = false;   // пользователь нажал «Подключиться» и не выходил
-let reconnectDelay = 1000;   // backoff: 1с -> 2 -> 4 -> ... -> 30с
+let reconnectDelay = 2000;   // backoff: 2с -> 4 -> 8 -> ... -> 30с, сброс после 60 c стабильности
 let reconnectTimer = null;
 let pingTimer = null, lastPongAt = 0;
 let offerInFlight = false;   // offer отправлен, answer ещё не принят: второй offer запрещён
@@ -90,6 +94,8 @@ function enqueue(fn) {
   return opChain;
 }
 let localCand = {}, remoteCand = {}, outIce = [];
+let sentIce = new Set(), remoteIceSeen = new Set(); // дедуп кандидатов
+let wsOpenedAt = 0, stableTimer = null, forceOffer = false;
 
 function status(t) { $("status").textContent = t; }
 function iceStatus() {
@@ -104,6 +110,7 @@ function resetPeer() {
   if (iceBadTimer) { clearTimeout(iceBadTimer); iceBadTimer = null; }
   if (pc) { try { pc.close(); } catch (e) {} pc = null; }
   pendingIce = []; localCand = {}; remoteCand = {}; outIce = [];
+  sentIce = new Set(); remoteIceSeen = new Set();
   offerInFlight = false;
   $("remote").srcObject = null;
   $("placeholder").style.display = "flex";
@@ -219,9 +226,12 @@ function newPeer() {
   };
   pc.onicecandidate = (e) => {
     if (!e.candidate) { status("Кандидаты собраны: " + JSON.stringify(localCand) + iceStatus()); return; }
+    if (sentIce.has(e.candidate.candidate) || sentIce.size >= 200) return; // дубль/кап
+    sentIce.add(e.candidate.candidate);
     const t = candType(e.candidate); localCand[t] = (localCand[t] || 0) + 1;
     const msg = JSON.stringify({ type: "ice", candidate: candJSON(e.candidate) });
-    if (ws && ws.readyState === 1) ws.send(msg); else outIce.push(msg);
+    if (ws && ws.readyState === 1) ws.send(msg);
+    else if (outIce.length < 100) outIce.push(msg);
   };
   pc.onicecandidateerror = (e) => {
     status("Ошибка ICE-кандидата: " + (e.url || "") + " код " + e.errorCode + " " + (e.errorText || "") + iceStatus());
@@ -252,7 +262,11 @@ function newPeer() {
 }
 
 async function addRemoteCand(c) {
-  if (!c || !c.candidate) return;
+  if (!c || !c.candidate || remoteIceSeen.has(c.candidate) || remoteIceSeen.size >= 200) return;
+  // Кандидаты старого ICE-поколения (чужой ufrag) только мусорят счётчики.
+  const ufrag = pc && pc.remoteDescription && (/a=ice-ufrag:(\S+)/.exec(pc.remoteDescription.sdp || "") || [])[1];
+  if (c.usernameFragment && ufrag && c.usernameFragment !== ufrag) return;
+  remoteIceSeen.add(c.candidate);
   const t = candType(c); remoteCand[t] = (remoteCand[t] || 0) + 1;
   try { await pc.addIceCandidate(c); }
   catch (e) { status("Кандидат отклонён (" + t + "): " + e.message + iceStatus()); }
@@ -264,12 +278,15 @@ async function addRemoteCand(c) {
 // только продлевает обрыв и даёт качели connected->checking->connected.
 function scheduleIceRestart(myPc) {
   if (iceBadTimer) return;
+  // failed сам не восстановится — restart быстро (2 c) одним offer;
+  // disconnected часто проходит сам — ждём 12 c.
+  const delay = myPc.iceConnectionState === "failed" ? 2000 : 12000;
   iceBadTimer = setTimeout(() => {
     iceBadTimer = null;
     if (!wantConnected || pc !== myPc) return;
     if (!["disconnected", "failed"].includes(myPc.iceConnectionState)) return;
     makeOffer(true);
-  }, 15000);
+  }, delay);
 }
 
 function makeOffer(iceRestart) { return enqueue(() => doMakeOffer(iceRestart)); }
@@ -277,7 +294,7 @@ function makeOffer(iceRestart) { return enqueue(() => doMakeOffer(iceRestart)); 
 async function doMakeOffer(iceRestart) {
   if (!ws || ws.readyState !== 1) return;
   if (iceRestart) {
-    const wait = 30000 - (Date.now() - lastIceRestartAt);
+    const wait = 10000 - (Date.now() - lastIceRestartAt); // не чаще раза в 10 c
     if (wait > 0) { console.log("ICE restart отложен на " + wait + " мс (лимит раз в 30 с)");
       setTimeout(() => { if (wantConnected && pc && ["disconnected","failed"].includes(pc.iceConnectionState)) makeOffer(true); }, wait + 100);
       return; }
@@ -291,9 +308,15 @@ async function doMakeOffer(iceRestart) {
   // Исключение: Минка переподключила сигналинг (peerRejoined) — один
   // renegotiation-offer без ICE restart: если её PC жив, она вернёт тот же
   // answer и ICE не дёрнется; если свежий — ответит по-новому.
-  if (!iceRestart && !peerRejoined && pc && pc.remoteDescription &&
-      ["checking", "connected", "completed"].includes(pc.iceConnectionState)) return;
-  peerRejoined = false;
+  // Живое медиа НЕ дёргаем renegotiation-offer'ом при флапе сигналинга:
+  // раньше каждый peer-joined/ready форсил offer -> ICE checking -> обрыв
+  // -> переподключение -> offer... самоподдерживающийся флап и сотни кандидатов.
+  // Offer нужен, только если Минка явно попросила (need-offer: у неё свежий PC)
+  // или ICE не connected.
+  if (!iceRestart && !forceOffer && pc && pc.remoteDescription &&
+      ["checking", "connected", "completed"].includes(pc.iceConnectionState)) { peerRejoined = false; return; }
+  peerRejoined = false; forceOffer = false;
+  localCand = {}; remoteCand = {}; sentIce = new Set(); // счётчики — на одно поколение ICE
   if (!pc || pc.connectionState === "closed") { resetPeer(); newPeer(); }
   const myPc = pc, gen = peerGen;
   offerInFlight = true;
@@ -317,26 +340,32 @@ function startPing() {
   lastPongAt = Date.now();
   pingTimer = setInterval(() => {
     if (!ws || ws.readyState !== 1) return;
-    // Watchdog: сервер молчит >70 c — соединение полуоткрытое, рвём сами,
-    // сработает автопереподключение.
-    if (Date.now() - lastPongAt > 70000) { try { ws.close(); } catch (e) {} return; }
+    // Watchdog 90 c: фоновая вкладка iOS тормозит таймеры, короткий watchdog
+    // сам рвал живое соединение. Сервер пингует сам, pong обновляет lastPongAt.
+    if (Date.now() - lastPongAt > 90000) { try { ws.close(); } catch (e) {} return; }
     ws.send(JSON.stringify({ type: "ping" }));
-  }, 25000);
+  }, 15000);
 }
 function stopPing() { if (pingTimer) { clearInterval(pingTimer); pingTimer = null; } }
 
 function connectSignaling() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(proto + "//" + location.host + "/ws?room=" + encodeURIComponent(roomCode) + "&role=sergej");
+  ws = new WebSocket(proto + "//" + location.host + "/ws?room=" + encodeURIComponent(roomCode) + "&role=sergej&sid=" + encodeURIComponent(TAB_SID) + "&v=" + BUILD);
   ws.onopen = () => {
-    reconnectDelay = 1000;
+    wsOpenedAt = Date.now();
+    // Backoff сбрасываем, только если соединение прожило 60 c. Раньше сброс
+    // на каждом open давал переподключение раз в 1 c при флапе.
+    if (stableTimer) clearTimeout(stableTimer);
+    stableTimer = setTimeout(() => { reconnectDelay = 2000; }, 60000);
     status("В комнате. Жду Минку…");
     for (const m of outIce) ws.send(m); outIce = [];
     startPing();
   };
   ws.onclose = (ev) => {
     stopPing();
-    if (ev.code === 4001) {
+    if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+    outIce = []; // кандидаты закрытого сигналинга устарели, не реплеим пачкой
+    if (ev.code === 4001 || ev.code === 4002) {
       // Нас заменило новое соединение той же роли (другая вкладка/перезагрузка).
       // Не переподключаемся, иначе две вкладки будут выкидывать друг друга по кругу.
       wantConnected = false;
@@ -345,9 +374,10 @@ function connectSignaling() {
       return;
     }
     if (!wantConnected) { status("Сигналинг закрыт."); $("connect").disabled = false; return; }
-    status("Сигналинг оборвался. Переподключаюсь через " + Math.round(reconnectDelay / 1000) + " c…");
-    reconnectTimer = setTimeout(connectSignaling, reconnectDelay);
-    reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+    const delay = reconnectDelay + Math.random() * 1000; // jitter против синхронных reconnect
+    status("Сигналинг оборвался. Переподключаюсь через " + Math.round(delay / 1000) + " c…");
+    reconnectTimer = setTimeout(connectSignaling, delay);
+    reconnectDelay = Math.min(Math.max(reconnectDelay * 2, 2000), 30000);
   };
   ws.onerror = () => { /* onclose следом всё объяснит и переподключит */ };
   ws.onmessage = async (ev) => {
@@ -368,6 +398,10 @@ function connectSignaling() {
         resetPeer(); status("Минка вошла в комнату, звоню…"); });
     }
     else if (msg.type === "ready") { makeOffer(false); }
+    else if (msg.type === "chat" && msg.action === "need-offer") {
+      // У Минки свежий PC (перезагрузка/новая вкладка): звоню заново даже при connected.
+      forceOffer = true; makeOffer(false);
+    }
     else if (msg.type === "chat" && msg.action === "ice-restart") {
       // Минка видит ICE disconnected/failed >10 с со своей стороны.
       console.log("Минка просит ICE restart");
@@ -396,7 +430,7 @@ function connectSignaling() {
     } else if (msg.type === "ice") {
       enqueue(async () => {
         if (pc && pc.remoteDescription) await addRemoteCand(msg.candidate);
-        else pendingIce.push(msg.candidate);
+        else if (pendingIce.length < 100) pendingIce.push(msg.candidate);
       });
     } else if (msg.type === "state") {
       $("badge").textContent = "Минка · i₀ · " + msg.state;
@@ -410,6 +444,11 @@ function connectSignaling() {
   };
 }
 
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !wantConnected) return;
+  if (ws && ws.readyState === 1) { lastPongAt = Date.now(); ws.send(JSON.stringify({ type: "ping" })); }
+  else if (!ws || ws.readyState === 3) { if (reconnectTimer) clearTimeout(reconnectTimer); connectSignaling(); }
+});
 $("connect").addEventListener("click", async () => {
   const room = $("room").value.trim();
   if (!/^[A-Za-z0-9_-]{8,128}$/.test(room)) { status("Код комнаты: минимум 8 символов, буквы/цифры/-/_"); return; }
