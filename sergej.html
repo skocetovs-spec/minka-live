@@ -17,6 +17,8 @@
   input { flex:1; min-width:0; background:rgba(11,18,32,.92); color:#e8ecf5; border:1px solid #2a3c66; border-radius:12px; padding:13px 12px; font-size:16px; }
   button { background:#2a4a8f; color:#fff; border:1px solid #4a74c9; border-radius:12px; padding:13px 18px; font-size:16px; }
   button:disabled { opacity:.45; }
+  #cameraRow { margin-top:8px; }
+  #cameraToggle { flex:1; }
   #badge { position:fixed; left:14px; top:calc(14px + env(safe-area-inset-top)); background:rgba(5,10,20,.72); padding:5px 12px; border-radius:999px; font-size:14px; z-index:5; }
 </style>
 </head>
@@ -33,6 +35,9 @@
   <div class="row">
     <input id="room" type="text" autocomplete="off" autocapitalize="off" placeholder="Секретный код комнаты" aria-label="Секретный код комнаты">
     <button id="connect">Подключиться</button>
+  </div>
+  <div class="row" id="cameraRow">
+    <button id="cameraToggle" type="button">⇄ Камера: передняя</button>
   </div>
 </div>
 
@@ -102,6 +107,92 @@ function iceStatus() {
   if (!pc) return "";
   return " · ICE: " + pc.iceConnectionState + " · связь: " + pc.connectionState + " · сигн.: " + pc.signalingState + " · TURN: " + turnStatus;
 }
+
+// --- Переключатель передней/задней камеры (iPhone Safari) ---
+// Выбор сохраняется в localStorage и применяется при следующем подключении.
+// Переключение на ходу — replaceTrack у существующего sender: PC не
+// пересобирается, renegotiation не нужна, связь не рвётся.
+let cameraFacing = (() => { try {
+  const s = localStorage.getItem("minka-camera-facing");
+  return (s === "environment" || s === "user") ? s : "user";
+} catch (e) { return "user"; } })();
+let cameraSwitching = false;
+function saveCameraFacing() {
+  try { localStorage.setItem("minka-camera-facing", cameraFacing); } catch (e) {}
+}
+function cameraName(f) { return f === "environment" ? "задняя" : "передняя"; }
+function updateCameraButton() {
+  $("cameraToggle").textContent = "⇄ Камера: " + cameraName(cameraFacing);
+  // Своё превью с передней камеры зеркалим, как в обычном селфи; в поток
+  // видео уходит незеркальным, задняя камера показывается как есть.
+  $("local").style.transform = cameraFacing === "user" ? "scaleX(-1)" : "";
+}
+function videoConstraints(facing, exact) {
+  return {
+    facingMode: exact ? { exact: facing } : { ideal: facing },
+    width: { ideal: 1280 }, height: { ideal: 720 },
+  };
+}
+async function replaceVideoOnPc(track) {
+  if (!pc) return;
+  let sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
+  if (!sender) {
+    const tr = pc.getTransceivers().find((t) => t.receiver && t.receiver.track && t.receiver.track.kind === "video");
+    sender = tr && tr.sender;
+  }
+  if (sender) await sender.replaceTrack(track);
+}
+async function switchCamera() {
+  if (cameraSwitching) return;
+  const target = cameraFacing === "environment" ? "user" : "environment";
+  const oldTrack = localStream && localStream.getVideoTracks()[0];
+  if (!oldTrack || oldTrack.readyState === "ended") {
+    // Ещё не подключены: просто запоминаем выбор на подключение.
+    cameraFacing = target; saveCameraFacing(); updateCameraButton();
+    status("Камера выбрана: " + cameraName(target) + ". Включится при подключении.");
+    return;
+  }
+  cameraSwitching = true;
+  $("cameraToggle").disabled = true;
+  let newStream = null;
+  try {
+    // Сначала получаем новую камеру, старую не трогаем: при любой ошибке
+    // остаёмся на прежней камере и связь не страдает.
+    try {
+      newStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(target, true), audio: false });
+    } catch (e) {
+      if (e.name !== "OverconstrainedError" && e.name !== "NotFoundError") throw e;
+      newStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(target, false), audio: false });
+    }
+    const newTrack = newStream.getVideoTracks()[0];
+    if (!newTrack) throw new Error("нет видеотрека");
+    const actual = newTrack.getSettings && newTrack.getSettings().facingMode;
+    if (actual && actual !== target) {
+      // Устройство отдало ту же камеру: честно остаёмся на ней.
+      newTrack.stop();
+      status("Камера " + cameraName(target) + " недоступна, осталась " + cameraName(cameraFacing) + "." + iceStatus());
+      return;
+    }
+    await replaceVideoOnPc(newTrack);
+    localStream.removeTrack(oldTrack);
+    localStream.addTrack(newTrack);
+    oldTrack.stop();
+    cameraFacing = actual || target;
+    saveCameraFacing(); updateCameraButton();
+    const v = $("local");
+    v.srcObject = localStream; // Safari надёжнее обновляет превью при переприсвоении
+    const p = v.play(); if (p) p.catch(() => {});
+    status("Камера: " + cameraName(cameraFacing) + "." + iceStatus());
+  } catch (e) {
+    if (newStream) for (const t of newStream.getTracks()) t.stop();
+    status("Не удалось переключить камеру, осталась " + cameraName(cameraFacing) + ". (" + (e.name || e.message) + ")" + iceStatus());
+  } finally {
+    cameraSwitching = false;
+    $("cameraToggle").disabled = false;
+  }
+}
+$("cameraToggle").addEventListener("click", switchCamera);
+updateCameraButton();
 
 function resetPeer() {
   peerGen++;
@@ -450,6 +541,7 @@ document.addEventListener("visibilitychange", () => {
   else if (!ws || ws.readyState === 3) { if (reconnectTimer) clearTimeout(reconnectTimer); connectSignaling(); }
 });
 $("connect").addEventListener("click", async () => {
+  if (cameraSwitching) { status("Подожди, камера переключается…"); return; }
   const room = $("room").value.trim();
   if (!/^[A-Za-z0-9_-]{8,128}$/.test(room)) { status("Код комнаты: минимум 8 символов, буквы/цифры/-/_"); return; }
   roomCode = room;
@@ -458,14 +550,22 @@ $("connect").addEventListener("click", async () => {
   if (!localStream || localStream.getTracks().some((t) => t.readyState === "ended")) {
     try {
       status("Запрашиваю камеру и микрофон…");
+      $("cameraToggle").disabled = true;
       localStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: videoConstraints(cameraFacing, false),
         audio: { echoCancellation: true, noiseSuppression: true },
       });
+      // Если устройство отдало другую камеру, чем выбрана, подпись — по факту.
+      const vt = localStream.getVideoTracks()[0];
+      const actual = vt && vt.getSettings && vt.getSettings().facingMode;
+      if (actual && actual !== cameraFacing) cameraFacing = actual;
+      updateCameraButton();
+      $("cameraToggle").disabled = false;
       $("local").srcObject = localStream;
     } catch (e) {
       status("Камера/микрофон запрещены. Разреши доступ для этой страницы в Safari и попробуй ещё раз. (" + e.name + ")");
       $("connect").disabled = false;
+      $("cameraToggle").disabled = false;
       wantConnected = false;
       return;
     }
