@@ -75,6 +75,12 @@ let pingTimer = null, lastPongAt = 0;
 let offerInFlight = false;   // offer отправлен, answer ещё не принят: второй offer запрещён
 let lastIceRestartAt = 0;
 let iceBadTimer = null;
+let peerLeftTimer = null;
+let peerRejoined = false; // Минка переподключила сигналинг: нужен один renegotiation-offer
+function pcAlive() {
+  return !!(pc && pc.connectionState !== "closed" && pc.remoteDescription &&
+    ["checking", "connected", "completed", "disconnected"].includes(pc.iceConnectionState));
+}
 let peerGen = 0;             // поколение PC: операции старого поколения не трогают новый
 let opChain = Promise.resolve();
 // Сериализация всех операций с PeerConnection: ready/peer-joined/offer/answer/ice
@@ -93,6 +99,8 @@ function iceStatus() {
 
 function resetPeer() {
   peerGen++;
+  peerRejoined = false;
+  if (peerLeftTimer) { clearTimeout(peerLeftTimer); peerLeftTimer = null; }
   if (iceBadTimer) { clearTimeout(iceBadTimer); iceBadTimer = null; }
   if (pc) { try { pc.close(); } catch (e) {} pc = null; }
   pendingIce = []; localCand = {}; remoteCand = {}; outIce = [];
@@ -173,6 +181,18 @@ function candType(c) {
   return m ? m[1] : "?";
 }
 
+function ensureRemotePlay() {
+  const v = $("remote");
+  v.playsInline = true;
+  const p = v.play();
+  if (p) p.catch(() => {
+    // iOS может запретить автоплей со звуком: пробуем muted, чтобы хотя бы
+    // образ Минки появился; звук вернётся после касания экрана.
+    if (!v.muted) { v.muted = true; v.play().catch(() => {}); }
+  });
+}
+document.addEventListener("touchend", () => { const v = $("remote"); if (v.muted) { v.muted = false; ensureRemotePlay(); } }, { passive: true });
+
 function newPeer() {
   const myPc = pc = new RTCPeerConnection({
     iceServers: iceServersCache,
@@ -183,7 +203,12 @@ function newPeer() {
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
   pc.ontrack = (e) => {
     // ontrack ещё не значит «видео идёт»: честно ждём первые кадры (onplaying).
-    $("remote").srcObject = e.streams[0];
+    // srcObject один раз, треки копим в один MediaStream (не заменяем поток).
+    const v = $("remote");
+    if (!(v.srcObject instanceof MediaStream)) v.srcObject = new MediaStream();
+    if (!v.srcObject.getTracks().includes(e.track)) v.srcObject.addTrack(e.track);
+    e.track.onunmute = () => ensureRemotePlay();
+    ensureRemotePlay();
     status("Получаю поток Минки…" + iceStatus());
   };
   $("remote").onplaying = () => {
@@ -233,8 +258,10 @@ async function addRemoteCand(c) {
   catch (e) { status("Кандидат отклонён (" + t + "): " + e.message + iceStatus()); }
 }
 
-// ICE disconnected/failed дольше 10 с -> один ICE restart,
-// не чаще раза в 15 с (lastIceRestartAt переживает пересоздание PC).
+// ICE disconnected/failed дольше 15 с -> один ICE restart,
+// не чаще раза в 30 с (lastIceRestartAt переживает пересоздание PC).
+// Кратковременный disconnected восстанавливается сам; ранний restart
+// только продлевает обрыв и даёт качели connected->checking->connected.
 function scheduleIceRestart(myPc) {
   if (iceBadTimer) return;
   iceBadTimer = setTimeout(() => {
@@ -242,7 +269,7 @@ function scheduleIceRestart(myPc) {
     if (!wantConnected || pc !== myPc) return;
     if (!["disconnected", "failed"].includes(myPc.iceConnectionState)) return;
     makeOffer(true);
-  }, 10000);
+  }, 15000);
 }
 
 function makeOffer(iceRestart) { return enqueue(() => doMakeOffer(iceRestart)); }
@@ -250,8 +277,8 @@ function makeOffer(iceRestart) { return enqueue(() => doMakeOffer(iceRestart)); 
 async function doMakeOffer(iceRestart) {
   if (!ws || ws.readyState !== 1) return;
   if (iceRestart) {
-    const wait = 15000 - (Date.now() - lastIceRestartAt);
-    if (wait > 0) { console.log("ICE restart отложен на " + wait + " мс (лимит раз в 15 с)");
+    const wait = 30000 - (Date.now() - lastIceRestartAt);
+    if (wait > 0) { console.log("ICE restart отложен на " + wait + " мс (лимит раз в 30 с)");
       setTimeout(() => { if (wantConnected && pc && ["disconnected","failed"].includes(pc.iceConnectionState)) makeOffer(true); }, wait + 100);
       return; }
   }
@@ -261,8 +288,12 @@ async function doMakeOffer(iceRestart) {
     console.log("offer пропущен: signalingState=" + pc.signalingState); return;
   }
   // Дубли ready не должны сбрасывать уже идущий/живой ICE обратно в "new".
-  if (!iceRestart && pc && pc.remoteDescription &&
+  // Исключение: Минка переподключила сигналинг (peerRejoined) — один
+  // renegotiation-offer без ICE restart: если её PC жив, она вернёт тот же
+  // answer и ICE не дёрнется; если свежий — ответит по-новому.
+  if (!iceRestart && !peerRejoined && pc && pc.remoteDescription &&
       ["checking", "connected", "completed"].includes(pc.iceConnectionState)) return;
+  peerRejoined = false;
   if (!pc || pc.connectionState === "closed") { resetPeer(); newPeer(); }
   const myPc = pc, gen = peerGen;
   offerInFlight = true;
@@ -324,15 +355,17 @@ function connectSignaling() {
     const msg = JSON.parse(ev.data);
     if (msg.type === "pong") { return; }
     else if (msg.type === "joined") {
-      // Мы (пере)вошли: старая медиа-сессия мертва, начинаем с чистого листа.
-      // Если Минка уже в комнате, следом придёт ready -> offer.
-      enqueue(() => { resetPeer();
+      // Переподключение сигналинга НЕ убивает живой PC (медиа идёт через TURN).
+      enqueue(() => {
+        if (pcAlive()) { console.log("сигналинг переподключился, живой PC сохранён"); return; }
+        resetPeer();
         status(msg.peerPresent ? "Минка в комнате, звоню…" : "В комнате. Жду Минку…"); });
     }
     else if (msg.type === "peer-joined") {
-      // Минка (пере)вошла: её PeerConnection свежий, наш старый ей не пара.
-      // Сбрасываем свой; следом сервер пришлёт ready -> сделаем новый offer.
-      enqueue(() => { resetPeer(); status("Минка вошла в комнату, звоню…"); });
+      enqueue(() => {
+        if (peerLeftTimer) { clearTimeout(peerLeftTimer); peerLeftTimer = null; }
+        if (pcAlive()) { peerRejoined = true; console.log("Минка переподключила сигналинг, живой PC сохранён"); return; }
+        resetPeer(); status("Минка вошла в комнату, звоню…"); });
     }
     else if (msg.type === "ready") { makeOffer(false); }
     else if (msg.type === "chat" && msg.action === "ice-restart") {
@@ -368,7 +401,11 @@ function connectSignaling() {
     } else if (msg.type === "state") {
       $("badge").textContent = "Минка · i₀ · " + msg.state;
     } else if (msg.type === "peer-left") {
-      enqueue(() => { status("Минка вышла из комнаты. Жду её возвращения…"); resetPeer(); });
+      enqueue(() => {
+        status("Минка вышла из комнаты. Жду её возвращения…");
+        if (peerLeftTimer) clearTimeout(peerLeftTimer);
+        peerLeftTimer = setTimeout(() => { peerLeftTimer = null; resetPeer(); }, 20000);
+      });
     }
   };
 }

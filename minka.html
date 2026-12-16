@@ -144,9 +144,15 @@ function draw(tms){
   }
   ctx.shadowBlur = 0;
   speakingLevel *= 0.94;
-  requestAnimationFrame(draw);
+  if (!document.hidden && !draw._scheduled) {
+    draw._scheduled = true;
+    requestAnimationFrame((t) => { draw._scheduled = false; draw(t); });
+  }
 }
 requestAnimationFrame(draw);
+// В фоновой вкладке rAF останавливается и партнёр видит застывший/чёрный кадр:
+// дорисовываем по таймеру, пока вкладка скрыта.
+setInterval(() => { if (document.hidden) draw(performance.now()); }, 200);
 
 
 // --- Состояния ---
@@ -165,18 +171,29 @@ const logEl = document.getElementById('log');
 function log(m){ logEl.textContent += m + "\n"; }
 function status(t){ document.getElementById('status').textContent = t; }
 let audioCtx=null, analyser=null, combinedStream=null;
+let micDestination=null, voiceGain=null, currentVoiceSrc=null;
 
 function buildStream(){
   if (combinedStream) return combinedStream;
   const videoStream = canvas.captureStream(30);
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  const micDestination = audioCtx.createMediaStreamDestination();
+  micDestination = audioCtx.createMediaStreamDestination();
   analyser = audioCtx.createAnalyser(); analyser.fftSize = 256;
-  analyser.connect(micDestination);
-  const osc = audioCtx.createOscillator(); const g = audioCtx.createGain();
-  g.gain.value = 0.001; osc.frequency.value = 440;
-  osc.connect(g); g.connect(analyser); osc.start();
+  // v7: в потоке по умолчанию ТИШИНА. Раньше здесь жил осциллятор 440 Гц
+  // с gain 0.001 — Сергей слышал его как гудок снятой трубки вместо голоса.
+  // Тишину даёт ConstantSource через gain 0 (трек живой, звука нет).
+  const silence = audioCtx.createConstantSource();
+  const silenceGain = audioCtx.createGain(); silenceGain.gain.value = 0;
+  silence.connect(silenceGain); silenceGain.connect(micDestination); silence.start();
+  // Голос идёт только через voiceGain в MediaStreamDestination (исходящий
+  // поток) и в analyser для пульса узлов. В динамики страницы НЕ играем:
+  // иначе эхо и ложное впечатление, что фраза ушла партнёру.
+  voiceGain = audioCtx.createGain(); voiceGain.gain.value = 1;
+  voiceGain.connect(micDestination);
+  voiceGain.connect(analyser);
   combinedStream = new MediaStream([...videoStream.getVideoTracks(), ...micDestination.stream.getAudioTracks()]);
+  for (const tr of combinedStream.getAudioTracks()) { tr.enabled = true; try { tr.contentHint = 'speech'; } catch(e){} }
+  for (const tr of combinedStream.getVideoTracks()) { tr.enabled = true; try { tr.contentHint = 'motion'; } catch(e){} }
   const data = new Uint8Array(analyser.frequencyBinCount);
   (function meter(){
     analyser.getByteTimeDomainData(data);
@@ -189,17 +206,26 @@ function buildStream(){
   return combinedStream;
 }
 
-async function playVoiceArrayBuffer(ab, label){
+async function ensureAudioRunning(){
   if (!audioCtx) buildStream();
-  await audioCtx.resume();
-  setState('speaking');
+  if (audioCtx.state !== 'running') {
+    try { await audioCtx.resume(); } catch(e){ log('AudioContext resume: ' + e.message); }
+  }
+  log('AudioContext: ' + audioCtx.state);
+  return audioCtx.state === 'running';
+}
+
+async function playVoiceArrayBuffer(ab, label){
+  await ensureAudioRunning();
   const buf = await audioCtx.decodeAudioData(ab);
+  if (currentVoiceSrc) { try { currentVoiceSrc.stop(); } catch(e){} currentVoiceSrc = null; }
   const src = audioCtx.createBufferSource(); src.buffer = buf;
-  src.connect(analyser);
-  src.connect(audioCtx.destination);
-  src.onended = () => setState('listening');
+  src.connect(voiceGain); // только в исходящий поток, не в динамики
+  currentVoiceSrc = src;
+  setState('speaking');
+  src.onended = () => { if (currentVoiceSrc === src) { currentVoiceSrc = null; setState('listening'); } };
   src.start();
-  log('Голос подан в поток: ' + label);
+  log('Голос подан в поток: ' + label + ' (' + buf.duration.toFixed(1) + ' c, AudioContext ' + audioCtx.state + ')');
 }
 
 document.getElementById('testVoice').addEventListener('click', async () => {
@@ -242,7 +268,12 @@ let reconnectDelay = 1000;
 let reconnectTimer = null;
 let pingTimer = null, lastPongAt = 0;
 let peerGen = 0;
-let iceBadTimer = null, lastRestartReqAt = 0;
+let iceBadTimer = null, lastRestartReqAt = 0, peerLeftTimer = null;
+function pcAlive() {
+  return !!(pc && pc.connectionState !== 'closed' && pc.remoteDescription &&
+    ['checking','connected','completed','disconnected'].includes(pc.iceConnectionState));
+}
+function sdpUfrag(sdp) { const m = /a=ice-ufrag:(\S+)/.exec(sdp || ''); return m ? m[1] : ''; }
 let opChain = Promise.resolve();
 // Сериализация операций с PeerConnection: offer/ice/reset строго по очереди.
 function enqueue(fn) {
@@ -259,6 +290,7 @@ function iceStatus(){
 
 function resetPeer(){
   peerGen++;
+  if (peerLeftTimer) { clearTimeout(peerLeftTimer); peerLeftTimer = null; }
   if (iceBadTimer) { clearTimeout(iceBadTimer); iceBadTimer = null; }
   if (pc) { try { pc.close(); } catch(e){} pc = null; }
   pendingIce = []; localCand = {}; remoteCand = {}; outIce = []; lastOfferSdp = '';
@@ -336,6 +368,17 @@ function candType(c) {
   return m ? m[1] : "?";
 }
 
+function ensureRemotePlay(){
+  const v = document.getElementById('remote');
+  v.playsInline = true;
+  const p = v.play();
+  if (p) p.catch(() => {
+    // Автоплей со звуком запрещён без жеста: глушим и играем видео,
+    // иначе чёрный экран при connected.
+    if (!v.muted) { v.muted = true; log('Remote autoplay: muted fallback'); v.play().catch(()=>{}); }
+  });
+}
+
 function newPeer(){
   const myPc = pc = new RTCPeerConnection({
     iceServers: iceServersCache,
@@ -346,7 +389,15 @@ function newPeer(){
   const stream = buildStream();
   for (const track of stream.getTracks()) pc.addTrack(track, stream);
   pc.ontrack = (e) => {
-    document.getElementById('remote').srcObject = e.streams[0];
+    const v = document.getElementById('remote');
+    // srcObject ставим ОДИН раз и копим треки в один MediaStream: замена
+    // srcObject на каждый ontrack (аудио/видео могут прийти разными потоками)
+    // давала чёрный экран при живом connected.
+    if (!(v.srcObject instanceof MediaStream)) v.srcObject = new MediaStream();
+    if (!v.srcObject.getTracks().includes(e.track)) v.srcObject.addTrack(e.track);
+    e.track.onunmute = () => ensureRemotePlay();
+    log('Трек Сергея: ' + e.track.kind + ' muted=' + e.track.muted);
+    ensureRemotePlay();
     status('Получаю поток Сергея…' + iceStatus());
   };
   document.getElementById('remote').onplaying = () => {
@@ -392,22 +443,23 @@ async function addRemoteCand(c){
   catch(e){ log('Кандидат отклонён (' + t + '): ' + e.message); }
 }
 
-// ICE disconnected/failed дольше 10 с: offer делает Сергей, поэтому просим его
+// ICE disconnected/failed дольше 15 с: offer делает Сергей, поэтому просим его
 // об ICE restart (тип chat сервер пересылает; action отличает от обычного чата).
-// Не чаще раза в 15 с; Сергей со своей стороны тоже ограничивает restart.
+// Не чаще раза в 30 с; кратковременный disconnected сам восстанавливается,
+// дёргать restart раньше — только продлевать обрыв.
 function scheduleRestartRequest(myPc){
   if (iceBadTimer) return;
   iceBadTimer = setTimeout(() => {
     iceBadTimer = null;
     if (!wantConnected || pc !== myPc) return;
     if (!['disconnected','failed'].includes(myPc.iceConnectionState)) return;
-    if (Date.now() - lastRestartReqAt < 15000) { scheduleRestartRequest(myPc); return; }
+    if (Date.now() - lastRestartReqAt < 30000) { scheduleRestartRequest(myPc); return; }
     lastRestartReqAt = Date.now();
     if (ws && ws.readyState === 1) {
       ws.send(JSON.stringify({type:'chat', action:'ice-restart'}));
       log('Попросила Сергея об ICE restart.');
     }
-  }, 10000);
+  }, 15000);
 }
 
 function startPing(){
@@ -453,11 +505,19 @@ function connectSignaling(){
     const msg = JSON.parse(ev.data);
     if (msg.type === 'pong') { return; }
     else if (msg.type === 'joined') {
-      enqueue(() => { resetPeer(); // мы (пере)вошли: старая медиа-сессия мертва
+      enqueue(() => {
+        // Переподключение сигналинга НЕ убивает живой PC: медиа идёт через
+        // TURN независимо от WebSocket. Раньше resetPeer здесь рвал связь
+        // при каждом флапе сигналинга (connected->checking->connected).
+        if (pcAlive()) { log('Сигналинг переподключился, живой PC сохранён, ICE ' + pc.iceConnectionState); return; }
+        resetPeer();
         status(msg.peerPresent ? 'Сергей в комнате, жду его звонка…' : 'В комнате. Жду Сергея…'); });
     }
     else if (msg.type === 'peer-joined') {
-      enqueue(() => { resetPeer(); // Сергей (пере)вошёл со свежим PC и сделает новый offer
+      enqueue(() => {
+        if (peerLeftTimer) { clearTimeout(peerLeftTimer); peerLeftTimer = null; }
+        if (pcAlive()) { log('Сергей переподключил сигналинг, живой PC сохранён'); return; }
+        resetPeer();
         status('Сергей вошёл в комнату, жду его звонка…'); });
     }
     else if (msg.type === 'offer') {
@@ -466,8 +526,10 @@ function connectSignaling(){
         // Дубль того же offer при stable: PC НЕ трогаем и ICE не сбрасываем.
         // Повторно шлём тот же answer — вдруг первый потерялся; если Сергей
         // его уже принял, он молча проигнорирует дубль в stable.
-        if (pc && offerSdp && offerSdp === lastOfferSdp &&
-            pc.signalingState === 'stable' && pc.localDescription) {
+        if (pc && pc.signalingState === 'stable' && pc.localDescription &&
+            offerSdp && (offerSdp === lastOfferSdp ||
+              (['connected','completed'].includes(pc.iceConnectionState) &&
+               sdpUfrag(offerSdp) && sdpUfrag(offerSdp) === sdpUfrag(pc.remoteDescription && pc.remoteDescription.sdp)))) {
           log('Дубль offer: повторно отправляю тот же answer, ICE ' + pc.iceConnectionState);
           if (ws && ws.readyState === 1)
             ws.send(JSON.stringify({type:'answer', sdp: sdpJSON(pc.localDescription)}));
@@ -504,7 +566,13 @@ function connectSignaling(){
         else pendingIce.push(msg.candidate);
       });
     } else if (msg.type === 'peer-left') {
-      enqueue(() => { status('Сергей вышел из комнаты. Жду его возвращения…'); resetPeer(); });
+      enqueue(() => {
+        status('Сергей вышел из комнаты. Жду его возвращения…');
+        // Не сбрасываем PC сразу: при флапе сигналинга Сергей вернётся за
+        // секунды и медиа продолжит идти по тому же PC.
+        if (peerLeftTimer) clearTimeout(peerLeftTimer);
+        peerLeftTimer = setTimeout(() => { peerLeftTimer = null; resetPeer(); }, 20000);
+      });
     }
   };
 }
@@ -515,7 +583,7 @@ document.getElementById('connect').addEventListener('click', async () => {
   wsRoom = room;
   wantConnected = true;
   buildStream();
-  await audioCtx.resume();
+  await ensureAudioRunning();
   document.getElementById('testVoice').disabled = false;
   document.getElementById('speakPhrase').disabled = false;
   document.getElementById('connect').disabled = true;
